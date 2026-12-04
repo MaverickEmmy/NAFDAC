@@ -1,4 +1,7 @@
 const STORAGE_KEY = "verisure-demo-records-v1";
+const PROFILE_NAME = "Samuel Adekunle";
+const PROFILE_FIRST_NAME = PROFILE_NAME.split(" ")[0];
+const PROFILE_INITIALS = PROFILE_NAME.split(" ").map((name) => name[0]).join("");
 
 const demoData = {
   products: [
@@ -202,6 +205,21 @@ function formatDate(value) {
   return new Date(`${value}T00:00:00`).toLocaleDateString("en-GB", { day: "2-digit", month: "short", year: "numeric" });
 }
 
+function getGreeting() {
+  const hour = new Date().getHours();
+  if (hour < 12) return "Good morning";
+  if (hour < 17) return "Good afternoon";
+  return "Good evening";
+}
+
+function getTodayLabel() {
+  return new Date().toLocaleDateString("en-NG", { weekday: "long", day: "numeric", month: "long", year: "numeric" }).toUpperCase();
+}
+
+function getTodayShortLabel() {
+  return new Date().toLocaleDateString("en-GB", { day: "2-digit", month: "short", year: "numeric" });
+}
+
 function getProduct(productId) {
   return data.products.find((product) => product.id === productId);
 }
@@ -233,13 +251,13 @@ function render() {
       </nav>
       <div class="sidebar-bottom">
         <div class="help-card"><span class="help-icon">${icon("shield", 18)}</span><strong>Building safer products</strong><p>Every batch deserves a clear, trustworthy identity.</p><a href="#" data-view="verify">Try product verification ${icon("arrow", 14)}</a></div>
-        <div class="profile"><span class="profile-avatar">AO</span><span><strong>Amaka Okafor</strong><small>Workspace admin</small></span>${icon("more", 18)}</div>
+        <div class="profile"><span class="profile-avatar">${PROFILE_INITIALS}</span><span><strong>${PROFILE_NAME}</strong><small>Workspace admin</small></span>${icon("more", 18)}</div>
       </div>
     </aside>
     <main class="main-shell">
       <header class="topbar">
         <div class="breadcrumb"><span>Workspace</span>${icon("chevron", 14)}<strong>${pageTitle()}</strong></div>
-        <div class="topbar-actions"><span class="environment-pill"><span></span> DEMO ENVIRONMENT</span><button class="icon-button notification-button" aria-label="Notifications">${icon("bell")}<i></i></button><span class="topbar-divider"></span><span class="today">${formatDate("2026-12-03")}</span></div>
+        <div class="topbar-actions"><span class="environment-pill"><span></span> DEMO ENVIRONMENT</span><button class="icon-button notification-button" aria-label="Notifications">${icon("bell")}<i></i></button><span class="topbar-divider"></span><span class="today">${getTodayShortLabel()}</span></div>
       </header>
       <section class="page-content">${pages[activeView]()}</section>
       <footer class="app-footer"><span>VeriSure is an independent product-traceability prototype.</span><span>Demo data only · Not affiliated with or endorsed by NAFDAC</span></footer>
@@ -263,7 +281,7 @@ function renderOverview() {
   const recent = [...data.batches].sort((a, b) => b.createdAt.localeCompare(a.createdAt)).slice(0, 4);
   return `
     <div class="page-heading">
-      <div><div class="eyebrow"><span class="eyebrow-dot"></span> THURSDAY, DECEMBER 3, 2026</div><h1>Good morning, Amaka <span class="wave">✦</span></h1><p class="page-subtitle">Here’s what’s happening across your product portfolio.</p></div>
+      <div><div class="eyebrow"><span class="eyebrow-dot"></span> ${getTodayLabel()}</div><h1>${getGreeting()}, ${PROFILE_FIRST_NAME} <span class="wave">✦</span></h1><p class="page-subtitle">Here’s what’s happening across your product portfolio.</p></div>
       <button class="button button-primary" data-action="new-product">${icon("plus", 18)} Register a product</button>
     </div>
     <div class="demo-notice">${icon("shield", 18)}<span><strong>Prototype workspace.</strong> The records below are sample data and are not linked to NAFDAC’s official product register. Do not rely on them to decide whether a real product is safe or registered.</span><button data-action="dismiss-notice" aria-label="Dismiss notice">${icon("close", 16)}</button></div>
