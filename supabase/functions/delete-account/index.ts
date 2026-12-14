@@ -79,6 +79,32 @@ Deno.serve(async (request) => {
   const adminClient = createClient(supabaseUrl, serviceRoleKey, {
     auth: { autoRefreshToken: false, persistSession: false }
   });
+  for (let batch = 0; batch < 20; batch++) {
+    const { data: files, error: listError } = await adminClient.storage
+      .from("customer-reports")
+      .list(user.id, { limit: 1000, offset: 0 });
+    if (listError) {
+      console.error("Could not list the customer's private report photos.", listError);
+      return jsonResponse({ error: "Account deletion could not clean up report photographs." }, 500, origin);
+    }
+    if (!files.length) break;
+    const paths = files
+      .filter((file) => file.id && file.name && !file.metadata?.mimetype?.includes("folder"))
+      .map((file) => `${user.id}/${file.name}`);
+    if (paths.length) {
+      const { error: photoError } = await adminClient.storage.from("customer-reports").remove(paths);
+      if (photoError) {
+        console.error("Could not remove the customer's private report photos.", photoError);
+        return jsonResponse({ error: "Account deletion could not clean up report photographs." }, 500, origin);
+      }
+    }
+    if (files.length < 1000) break;
+    if (batch === 19) {
+      console.error("Account deletion exceeded the private-photo cleanup batch limit.");
+      return jsonResponse({ error: "Account deletion could not finish cleaning up report photographs." }, 500, origin);
+    }
+  }
+
   const { error: deletionError } = await adminClient.auth.admin.deleteUser(user.id);
   if (deletionError) {
     console.error("Could not delete the authenticated customer's account.", deletionError);

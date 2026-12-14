@@ -28,17 +28,65 @@ VITE_PHONE_OTP_ENABLED=false
 
 The three feature flags must remain `false` until each provider has been configured and tested in the Supabase project. Restart Vite after editing environment values.
 
-Apply the profile schema and deploy account deletion:
+Apply the profile, product-verification, administrator, and customer-engagement schemas, then deploy the Edge Functions:
 
 ```powershell
 npx.cmd supabase login
 npx.cmd supabase link --project-ref <project-ref>
 npx.cmd supabase db push
 npx.cmd supabase secrets set APP_ALLOWED_ORIGINS=http://localhost:5173,http://127.0.0.1:5173,https://<your-production-domain>
+npx.cmd supabase secrets set RATE_LIMIT_SECRET=<unique-random-server-only-secret>
 npx.cmd supabase functions deploy delete-account
+npx.cmd supabase functions deploy verify-product
+npx.cmd supabase functions deploy cleanup-report-photos
 ```
 
-The Edge Function uses Supabase's server-side `SUPABASE_URL`, `SUPABASE_ANON_KEY`, and `SUPABASE_SERVICE_ROLE_KEY` environment values. Do not copy the service-role key into this repository or into `.env.local`. The function verifies the caller's access token and deletes only that caller's Auth user; the profile row is removed by its `ON DELETE CASCADE` foreign key.
+The account-deletion Edge Function verifies the caller's access token and deletes only that caller's Auth user; the profile row is removed by its `ON DELETE CASCADE` foreign key. Edge Functions use Supabase's server-side environment values. Do not copy the service-role key into this repository or into `.env.local`.
+
+`RATE_LIMIT_SECRET` must be a high-entropy secret, kept only in Supabase Edge Function secrets. Do not use a `VITE_*` variable or expose it in browser code. `APP_ALLOWED_ORIGINS` must contain the exact browser origins used by local development and production; remove development origins before launch if they are no longer needed.
+
+The administrator portal is a separate `/admin.html` entry point. Its initial login is not sufficient for access: the backend checks `admin_roles` for the authenticated user, and table policies repeat that check. There is no customer sign-up or profile-edit path that can grant an administrator role.
+
+To provision an administrator, first create the user's Auth account through a trusted Supabase project-owner workflow and confirm the email. Then run this in the SQL editor, substituting the Auth user's UUID:
+
+```sql
+do $$
+declare
+  target_admin uuid;
+begin
+  select id into target_admin
+  from auth.users
+  where id = '<AUTH_USER_UUID>'::uuid
+    and email_confirmed_at is not null;
+
+  if target_admin is null then
+    raise exception 'No confirmed Auth user found for that UUID';
+  end if;
+
+  insert into public.admin_roles (user_id)
+  values (target_admin)
+  on conflict (user_id) do nothing;
+end;
+$$;
+```
+
+Only project owners should run role-provisioning SQL. To revoke access, delete that user's row from `public.admin_roles`. Role changes are recorded in the administrator audit log. Add companies and products only from trusted registration data in the protected portal; no sample records or production administrator accounts are created by these migrations.
+
+The migrations create the public `verisure-catalog` bucket for catalog imagery and the private `customer-reports` bucket for counterfeit-report photos. Confirm the catalog's public setting is intentional. The app removes photo metadata before upload; keep report photos private and do not expose service-role credentials.
+
+Verification records and in-app notifications are retained for 365 days; closed customer enquiries and resolved counterfeit reports are also removed after 365 days, and audit records after two years. Open customer cases are retained until closed/resolved. The daily retention function also purges expired verification rate-limit digests and queues photos belonging to deleted reports. Schedule `select public.purge_expired_verisure_data();` daily using Supabase Cron (enable `pg_cron` if needed). The maintenance function is restricted to the service role and project owner.
+
+Schedule the deployed `cleanup-report-photos` Edge Function to run daily as a separate trusted job, using the Supabase service-role bearer token for its authorization header. It drains the private-photo cleanup queue created by retention. Do not expose that token in the frontend or to customers; configure the scheduler with a server-side secret. Until both jobs are scheduled, expired report photos may remain in private storage and queued objects will not be removed.
+
+Company follows, in-app notifications, customer enquiries, counterfeit reports and preference controls are database-backed. Marketing notices are in-app only and require both profile marketing consent and the notification preference. Approximate country collection is off by default and stored only for signed-in customers who opt in; raw IP addresses are not stored by the application. This is not a manufacturing-location signal. Cookie choices are stored in the browser; this implementation has no analytics or marketing trackers configured, so opting into those categories does not currently activate tracking.
+
+The Privacy Policy and Terms and Conditions in the app are owner-review drafts, not legal advice or legal approval. The operator legal identity, privacy contact, hosting region, subprocessors, governing law and dispute details are not configured. Complete these details, confirm data-retention and rights-request procedures, and obtain qualified review before public launch. No address, legal identity or regulatory endorsement should be inferred from the drafts.
+
+The public `verify-product` function validates each code through a database function using the server-side service-role key. Direct client access to product records and verification-code hashes is revoked. Register companies, products, batches, and codes in the protected administrator portal. Generated codes are stored as SHA-256 digests and displayed only once; save the plaintext code securely for packaging.
+
+The first successful lookup of a registered, unflagged code returns `AUTHENTIC`; later lookups, inactive batches, or codes explicitly flagged by administrators return `SUSPICIOUS`. Unknown codes return `UNRECOGNISED`. The database increments the code counter atomically and records the result without storing raw codes or precise verification locations. The signed-in customer's ID is attached to the server record and protected by row-level security. The customer-facing history is also saved locally in the current browser. A first code match still cannot prove that the physical product is genuine, because a copied QR code can be scanned first. No product records are seeded; verification remains unavailable until trusted products and unique codes are added through the protected administrator portal.
+
+Camera scanning requires a secure context (HTTPS or localhost) and browser camera permission. If permission is denied or camera access is unavailable, customers can enter the printed verification code manually.
 
 ## 3. Configure email authentication
 
@@ -75,7 +123,8 @@ Configure an SMS provider and phone authentication in **Supabase Dashboard → A
 
 - Keep the `profiles` RLS policies and grants from the migration enabled. Do not expose service-role credentials.
 - Configure Supabase Auth rate limits and CAPTCHA/abuse controls before public launch.
-- Replace the prototype's terms text with reviewed Terms and Privacy content and update the terms version in the migration/function before collecting consent.
+- Replace the draft Terms and Privacy content with owner-approved text, configure a monitored privacy contact and data-rights process, and update the terms version in the migration/function before collecting consent.
 - Use HTTPS in production; register only exact production origins and redirect URLs.
 - Deletion removes the Auth user and cascades the profile. Decide and document any legal retention requirements before production use.
 - Verification history remains browser-local and is not included in account deletion because it is not uploaded to Supabase.
+- Configure and test daily database-retention and private-photo-cleanup jobs. Confirm provider log and backup retention separately.

@@ -2,3 +2,9 @@ project_id = "verisure"
 
 [functions.delete-account]
 verify_jwt = true
+
+[functions.verify-product]
+verify_jwt = false
+
+[functions.cleanup-report-photos]
+verify_jwt = true

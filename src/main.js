@@ -5,29 +5,20 @@ import {
   supabaseConfigured,
   supabaseConfigurationError
 } from "./auth.js";
+import {
+  getScanStatistics,
+  isValidVerificationCode,
+  normalizeVerificationCode,
+  requestProductVerification
+} from "./verification.js";
 
-const STORAGE_KEY = "verisure-demo-records-v1";
-const HISTORY_KEY = "verisure-verification-history-v1";
+const STORAGE_KEY = "verisure-business-preview-records-v2";
+const HISTORY_KEY = "verisure-verification-history-v2";
 const THEME_KEY = "verisure-theme-v1";
 const COOKIE_KEY = "verisure-cookie-preferences-v1";
 const PROFILE_NAME = "Samuel Adekunle";
 const PROFILE_FIRST_NAME = PROFILE_NAME.split(" ")[0];
 const PROFILE_INITIALS = PROFILE_NAME.split(" ").map((name) => name[0]).join("");
-
-const demoData = {
-  products: [
-    { id: "p1", name: "PureSpring Drinking Water", company: "PureSpring Beverages Ltd.", regNo: "NAFDAC-DEMO-001", category: "Beverages", createdAt: "2026-10-12" },
-    { id: "p2", name: "Daily Harvest Tomato Paste", company: "Harvest Foods Nigeria", regNo: "NAFDAC-DEMO-002", category: "Food", createdAt: "2026-10-18" },
-    { id: "p3", name: "GentleCare Baby Lotion", company: "GentleCare Consumer Products", regNo: "NAFDAC-DEMO-003", category: "Cosmetics", createdAt: "2026-11-03" },
-    { id: "p4", name: "VitaBoost Orange Drink", company: "VitaBoost Nigeria Ltd.", regNo: "NAFDAC-DEMO-004", category: "Beverages", createdAt: "2026-11-10" }
-  ],
-  batches: [
-    { id: "b1", productId: "p1", code: "VS-PS-26-10482", batchNo: "PS-10482", units: 2400, expiry: "2027-06-30", createdAt: "2026-11-28", scans: 142 },
-    { id: "b2", productId: "p2", code: "VS-HF-26-88317", batchNo: "HF-88317", units: 1800, expiry: "2027-10-12", createdAt: "2026-11-27", scans: 86 },
-    { id: "b3", productId: "p3", code: "VS-GC-26-22741", batchNo: "GC-22741", units: 950, expiry: "2027-12-01", createdAt: "2026-11-25", scans: 61 },
-    { id: "b4", productId: "p4", code: "VS-VB-26-59106", batchNo: "VB-59106", units: 3100, expiry: "2027-08-15", createdAt: "2026-11-23", scans: 0 }
-  ]
-};
 
 const viewPaths = {
   home: "/",
@@ -42,16 +33,36 @@ const viewPaths = {
   forgotPassword: "/forgot-password",
   resendVerification: "/resend-verification",
   resetPassword: "/reset-password",
-  completeProfile: "/complete-profile"
+  completeProfile: "/complete-profile",
+  privacy: "/privacy-policy",
+  terms: "/terms-and-conditions"
 };
 const pathViews = Object.fromEntries(Object.entries(viewPaths).map(([view, path]) => [path, view]));
 
 let data = loadData();
 let history = loadHistory();
+let customerNotifications = [];
+let notificationsLoading = false;
+let notificationsError = "";
+let notificationUnreadCount = 0;
+let notificationPreferences = {
+  marketing_enabled: false,
+  verification_alerts_enabled: true,
+  location_intelligence_enabled: false
+};
+let notificationPreferencesError = "";
+let companyDirectory = [];
+let followedCompanyIds = new Set();
+let companiesLoading = false;
+let companiesError = "";
+let pendingReport = { productName: "", code: "" };
+let cookiePreferences = loadCookiePreferences();
 let activeView = resolveView(window.location.hash);
 let searchTerm = "";
-let activeCamera = null;
-let scanLoop = null;
+let historySearchTerm = "";
+let historyStatusFilter = "ALL";
+let cameraControls = null;
+let activeVerificationResult = null;
 let mobileMenuOpen = false;
 let themePreference = "system";
 let modalTrigger = null;
@@ -65,6 +76,7 @@ let pendingAccountChange = null;
 let pendingAuthEmail = "";
 let pendingAuthNotice = "";
 let pendingMarketingConsent = false;
+let authInitialized = false;
 
 const app = document.querySelector("#app");
 try {
@@ -90,7 +102,7 @@ function loadData() {
   } catch (error) {
     console.error("Could not load saved demo records.", error);
   }
-  return structuredClone(demoData);
+  return { products: [], batches: [] };
 }
 
 function loadHistory() {
@@ -98,12 +110,34 @@ function loadHistory() {
     const saved = localStorage.getItem(HISTORY_KEY);
     if (saved) {
       const parsed = JSON.parse(saved);
-      if (Array.isArray(parsed)) return parsed;
+      if (Array.isArray(parsed)) {
+        return parsed.filter((entry) =>
+          entry &&
+          typeof entry.code === "string" &&
+          ["AUTHENTIC", "SUSPICIOUS", "UNRECOGNISED"].includes(entry.status) &&
+          typeof entry.verified_at === "string"
+        );
+      }
     }
   } catch (error) {
     console.error("Could not load verification history.", error);
   }
   return [];
+}
+
+function loadCookiePreferences() {
+  try {
+    const saved = JSON.parse(localStorage.getItem(COOKIE_KEY) || "null");
+    if (
+      saved &&
+      saved.essential === true &&
+      typeof saved.analytics === "boolean" &&
+      typeof saved.marketing === "boolean"
+    ) return saved;
+  } catch (error) {
+    console.error("Could not load cookie preferences.", error);
+  }
+  return null;
 }
 
 function saveHistory() {
@@ -317,6 +351,8 @@ function render() {
     resendVerification: renderResendVerification,
     resetPassword: renderResetPassword,
     completeProfile: renderCompleteProfile,
+    privacy: renderPrivacyPolicy,
+    terms: renderTermsAndConditions,
     notfound: renderNotFound
   };
   if (activeView === "profile" && authReady && !authUser) {
@@ -349,7 +385,7 @@ function render() {
           ${navItem("verify", "scan", "Verify Product")}
           ${navItem("history", "calendar", "Verification History")}
           ${navItem("companies", "box", "Companies")}
-          ${navItem("notifications", "bell", "Notifications")}
+          ${navItem("notifications", "bell", "Notifications", notificationUnreadCount ? `<span class="notification-badge" aria-label="${notificationUnreadCount} unread">${notificationUnreadCount > 99 ? "99+" : notificationUnreadCount}</span>` : "")}
           ${navItem("help", "shield", "Help Centre")}
           ${navItem("profile", "user", "My Profile")}
           ${authUser
@@ -361,7 +397,26 @@ function render() {
       ${renderFooter()}
     </div>
     <div id="modal-root"></div><div id="toast-root" aria-live="polite"></div>
+    ${renderCookieConsent()}
   `;
+}
+
+function updateNotificationBadge() {
+  const link = document.querySelector('.nav-item[data-view="notifications"]');
+  if (!link) return;
+  const current = link.querySelector(".notification-badge");
+  if (!notificationUnreadCount) {
+    current?.remove();
+    return;
+  }
+  const label = `${notificationUnreadCount} unread`;
+  const text = notificationUnreadCount > 99 ? "99+" : String(notificationUnreadCount);
+  if (current) {
+    current.textContent = text;
+    current.setAttribute("aria-label", label);
+  } else {
+    link.insertAdjacentHTML("beforeend", `<span class="notification-badge" aria-label="${label}">${text}</span>`);
+  }
 }
 
 function navItem(view, glyph, label, badge = "") {
@@ -383,6 +438,8 @@ function pageTitle() {
     resendVerification: "Verify email",
     resetPassword: "Reset password",
     completeProfile: "Complete your account",
+    privacy: "Privacy policy",
+    terms: "Terms and conditions",
     notfound: "Page not found"
   }[activeView];
 }
@@ -390,8 +447,8 @@ function pageTitle() {
 function pageDescription() {
   return {
     home: "VeriSure helps consumers check product details using a product QR code or verification code.",
-    verify: "Scan a product QR code or enter its verification code to review the available product details.",
-    history: "Review product verification checks saved in this browser.",
+    verify: "Scan a product QR code or enter its verification code for a server-validated product check.",
+    history: "Review product verification checks saved privately in this browser.",
     companies: "Browse company names represented in the VeriSure demonstration catalogue.",
     notifications: "See updates and notifications from VeriSure.",
     help: "Find guidance on product checks, account preferences, and using VeriSure.",
@@ -402,6 +459,8 @@ function pageDescription() {
     resendVerification: "Resend the secure email verification link for your account.",
     resetPassword: "Set a new password for your VeriSure account.",
     completeProfile: "Complete your VeriSure account details and consent preferences.",
+    privacy: "Draft privacy policy describing VeriSure's actual data practices.",
+    terms: "Draft terms and conditions for VeriSure customer use.",
     notfound: "The VeriSure page you requested could not be found."
   }[activeView];
 }
@@ -410,47 +469,385 @@ function renderFooter() {
   return `<footer class="site-footer">
     <div class="footer-main">
       <div class="footer-about"><a class="brand" href="#/" data-view="home"><span class="brand-mark">${icon("shield", 21)}</span><span class="brand-name">VeriSure<span>.</span></span></a><p>Product information, made easier to check.</p><small>VeriSure is an independent prototype and is not affiliated with or endorsed by any regulator.</small></div>
-      <div class="footer-links"><a href="#/help-centre" data-view="help">About VeriSure</a><a href="#/help-centre" data-view="help">Contact Us</a><a href="#/help-centre" data-view="help">Help Centre</a><a href="#/login" data-view="login">Sign in</a><a href="#/register" data-view="register">Create account</a><button type="button" data-action="show-policy" data-policy="privacy">Privacy Policy</button><button type="button" data-action="show-policy" data-policy="terms">Terms and Conditions</button><button type="button" data-action="cookie-preferences">Cookie Preferences</button></div>
+      <div class="footer-links"><a href="#/help-centre" data-view="help">About VeriSure</a><a href="#/help-centre" data-view="help">Contact Us</a><a href="#/help-centre" data-view="help">Help Centre</a><a href="#/privacy-policy" data-view="privacy">Privacy Policy (draft)</a><a href="#/terms-and-conditions" data-view="terms">Terms and Conditions (draft)</a><button type="button" data-action="cookie-preferences">Cookie Preferences</button></div>
     </div>
-    <div class="footer-bottom"><span>© ${new Date().getFullYear()} VeriSure. All rights reserved.</span><span>Demo experience · Product checks are not official regulatory decisions.</span></div>
+    <div class="footer-bottom"><span>© ${new Date().getFullYear()} VeriSure. All rights reserved.</span><span>A code check is not proof of physical product authenticity.</span></div>
   </footer>`;
+}
+
+function renderCookieConsent() {
+  if (cookiePreferences) return "";
+  return `<aside class="cookie-consent" aria-label="Cookie and browser storage choices"><div><strong>Privacy choices</strong><p>Essential browser storage supports sign-in and saved preferences. Optional analytics and marketing tracking are off; no analytics or marketing trackers are currently configured.</p></div><div class="cookie-consent-actions"><button class="button button-secondary button-small" type="button" data-action="reject-cookies">Reject optional</button><button class="button button-secondary button-small" type="button" data-action="customize-cookies">Customize</button><button class="button button-primary button-small" type="button" data-action="accept-cookies">Accept optional</button></div></aside>`;
+}
+
+function renderCookiePreferencesModal() {
+  const preferences = cookiePreferences || { analytics: false, marketing: false };
+  renderModal(`<h2>Cookie and storage preferences</h2><p>Essential local storage supports authentication, security and saved choices and cannot be disabled here. Optional tracking services are not currently configured; enabling a category will not load a tracker unless the owner later integrates one with consent gating.</p><label class="cookie-option"><input type="checkbox" checked disabled/> Essential storage (always active)</label><label class="cookie-option"><input id="cookie-analytics" type="checkbox" ${preferences.analytics ? "checked" : ""}/> Analytics cookies or similar storage</label><label class="cookie-option"><input id="cookie-marketing" type="checkbox" ${preferences.marketing ? "checked" : ""}/> Marketing cookies or similar storage</label><p class="field-help">Your choices are stored in this browser. You can reopen this panel from the footer.</p><button class="button button-primary modal-submit" type="button" data-action="save-cookie-preferences">Save preferences</button>`, "Cookie and storage preferences");
 }
 
 function renderHome() {
   const recent = history.slice(0, 3);
-  const newProducts = [...data.products].sort((a, b) => b.createdAt.localeCompare(a.createdAt)).slice(0, 3);
   const recentSection = recent.length
-    ? `<div class="recent-checks">${recent.map((item) => `<article class="recent-check"><span class="recent-status ${item.matched ? "matched" : "unmatched"}">${item.matched ? icon("check", 17) : icon("close", 17)}</span><div><strong>${escapeHtml(item.productName || "Code checked")}</strong><small>${escapeHtml(item.code)} · ${new Date(item.checkedAt).toLocaleDateString()}</small></div><span class="recent-result">${item.matched ? "Demo record match" : "No match"}</span></article>`).join("")}</div>`
+    ? `<div class="recent-checks">${recent.map((item) => `<article class="recent-check"><span class="recent-status ${item.status.toLowerCase()}">${icon(item.status === "AUTHENTIC" ? "check" : "close", 17)}</span><div><strong>${escapeHtml(item.product?.name || "Unrecognised code")}</strong><small>${escapeHtml(item.code)} · ${new Date(item.verified_at).toLocaleDateString()}</small></div><span class="recent-result">${escapeHtml(item.status)}</span></article>`).join("")}</div>`
     : `<div class="empty-state compact-empty"><span class="empty-icon">${icon("scan", 23)}</span><h3>No checks yet</h3><p>Your product checks will appear here after you scan or enter a code.</p></div>`;
   return `
     <section class="welcome-hero">
       <div class="hero-copy"><span class="eyebrow"><span class="eyebrow-dot"></span> PRODUCT INFORMATION, WITH CLARITY</span><h1>Know more about<br/>what you bring home.</h1><p>Use a product’s unique code to review the information available in VeriSure. A check is one step toward making an informed choice.</p><div class="hero-actions"><a class="button button-primary button-large" href="#/verify-product" data-view="verify">${icon("scan", 19)} Scan a product</a><a class="button button-outline button-large" href="#/verify-product" data-view="verify" data-focus-code="true">Enter verification code</a></div><div class="hero-note">${icon("shield", 16)} A code match alone cannot confirm authenticity or safety.</div></div>
       <div class="hero-art" aria-hidden="true"><div class="hero-ring ring-one"></div><div class="hero-ring ring-two"></div><div class="hero-product"><span class="hero-product-mark">${icon("shield", 35)}</span><span class="hero-product-lines"></span><span class="hero-product-tag">CHECK<br/>THE CODE</span></div><span class="hero-spark spark-one">${icon("check", 17)}</span><span class="hero-spark spark-two">${icon("scan", 17)}</span></div>
     </section>
-    <div class="notice-banner">${icon("shield", 19)}<p><strong>Demo experience.</strong> VeriSure currently checks sample records in this browser only. Results are not official product registrations, authenticity checks, or safety guarantees.</p></div>
+    <div class="notice-banner">${icon("shield", 19)}<p><strong>Backend-validated checks.</strong> A registered code is not proof that the physical product is genuine. Repeated use is flagged for review.</p></div>
+    ${renderScanStatistics()}
     <section class="content-section how-section"><div class="section-heading"><span class="eyebrow">A SIMPLE PRODUCT CHECK</span><h2>How verification works</h2><p>Follow the code on the product and review the returned details carefully.</p></div><div class="steps-grid"><article class="step-card"><span class="step-number">01</span><span class="step-icon">${icon("scan", 21)}</span><h3>Find the code</h3><p>Look for a QR label or unique verification code on the product packaging.</p></article><article class="step-card"><span class="step-number">02</span><span class="step-icon">${icon("camera", 21)}</span><h3>Scan or enter it</h3><p>Use your camera or type the code exactly as it appears on the label.</p></article><article class="step-card"><span class="step-number">03</span><span class="step-icon">${icon("check", 21)}</span><h3>Review the details</h3><p>Compare the available product information with the package in your hands.</p></article></div></section>
     <section class="content-section recent-section"><div class="section-heading section-heading-row"><div><span class="eyebrow">YOUR ACTIVITY</span><h2>Recently checked</h2><p>Checks saved on this device only.</p></div><a href="#/verification-history" data-view="history" class="text-link">View history ${icon("arrow", 15)}</a></div>${recentSection}</section>
-    <section class="updates-section"><div class="updates-copy"><span class="eyebrow">FROM THE VERISURE TEAM</span><h2>Updates & new products</h2><p>There are no company announcements yet. These latest entries are sample catalogue records, not launch announcements.</p><div class="new-product-list">${newProducts.map((product) => `<div class="new-product-item"><span class="new-product-icon">${icon("box", 17)}</span><span><strong>${escapeHtml(product.name)}</strong><small>${escapeHtml(product.company)} · Sample record</small></span></div>`).join("")}</div><a href="#/companies" data-view="companies" class="text-link">Browse listed companies ${icon("arrow", 15)}</a></div><span class="updates-mark">${icon("layers", 30)}</span></section>
-    <section class="closing-cta"><div><span class="eyebrow">READY TO CHECK?</span><h2>Start with the code on your product.</h2><p>Scan the QR code or enter the printed verification code to see whether a demo record matches.</p></div><a href="#/verify-product" data-view="verify" class="button button-light button-large">${icon("scan", 18)} Verify a product ${icon("arrow", 16)}</a></section>
+    <section class="closing-cta"><div><span class="eyebrow">READY TO CHECK?</span><h2>Start with the code on your product.</h2><p>Scan the QR code or enter the printed verification code to request a backend check.</p></div><a href="#/verify-product" data-view="verify" class="button button-light button-large">${icon("scan", 18)} Verify a product ${icon("arrow", 16)}</a></section>
   `;
 }
 
+function renderScanStatistics() {
+  const statistics = getScanStatistics(history);
+  return `<section class="scan-statistics" aria-label="Scan statistics"><div class="section-heading"><span class="eyebrow">YOUR ACTIVITY</span><h2>Scan statistics</h2><p>Counts are based on verification history saved on this device.</p></div><div class="metrics-grid">${metricCard("Total scans", formatNumber(statistics.total), "On this device", "scan", "green", "All checks")}${metricCard("Successful verifications", formatNumber(statistics.authentic), "Registered, first use", "check", "blue", "Authentic")}${metricCard("Suspicious products", formatNumber(statistics.suspicious), "Repeated code use", "shield", "amber", "Review")}${metricCard("Unrecognised codes", formatNumber(statistics.unrecognised), "Not registered", "search", "violet", "No match")}</div></section>`;
+}
+
+function renderHistoryEntries() {
+  const query = historySearchTerm.trim().toLowerCase();
+  const entries = history.filter((item) => {
+    const matchesStatus = historyStatusFilter === "ALL" || item.status === historyStatusFilter;
+    const matchesQuery = `${item.code} ${item.product?.name || ""} ${item.product?.manufacturer || ""}`.toLowerCase().includes(query);
+    return matchesStatus && matchesQuery;
+  });
+  if (!entries.length) {
+    const message = history.length
+      ? "No saved checks match your search or filter."
+      : "When you verify a code, the result will appear here.";
+    return `<div class="empty-state"><span class="empty-icon">${icon("calendar", 25)}</span><h2>${history.length ? "No matching checks" : "No verification history"}</h2><p>${message}</p>${history.length ? "" : `<a class="button button-primary" href="#/verify-product" data-view="verify">${icon("scan", 17)} Verify a product</a>`}</div>`;
+  }
+  return entries.map((item) => `<article class="history-entry"><span class="recent-status ${item.status.toLowerCase()}">${icon(item.status === "AUTHENTIC" ? "check" : "close", 17)}</span><div class="history-entry-info"><strong>${escapeHtml(item.product?.name || "Unrecognised code")}</strong><small>${escapeHtml(item.code)} · ${new Date(item.verified_at).toLocaleString()}</small></div><span class="recent-result">${escapeHtml(item.status)}</span><button class="button button-secondary button-small" type="button" data-action="revisit-result" data-id="${escapeHtml(item.id)}">View result</button></article>`).join("");
+}
+
 function renderHistory() {
-  const entries = history.map((item) => `<article class="history-entry"><span class="recent-status ${item.matched ? "matched" : "unmatched"}">${item.matched ? icon("check", 17) : icon("close", 17)}</span><div class="history-entry-info"><strong>${escapeHtml(item.productName || "No matching product")}</strong><small>${escapeHtml(item.code)} · ${new Date(item.checkedAt).toLocaleString()}</small></div><span class="recent-result">${item.matched ? "Demo record match" : "No match in demo data"}</span></article>`).join("");
-  return `<section class="page-intro"><span class="eyebrow">YOUR ACTIVITY</span><h1>Verification history</h1><p>Only checks made on this device are listed. Your history is stored locally in this browser.</p></section><div class="notice-banner">${icon("shield", 18)}<p>History is private to this browser and is not synced to an account.</p></div><section class="panel history-panel" aria-live="polite">${entries || `<div class="empty-state"><span class="empty-icon">${icon("calendar", 25)}</span><h2>No verification history</h2><p>When you check a product code, its result will appear here.</p><a class="button button-primary" href="#/verify-product" data-view="verify">${icon("scan", 17)} Verify a product</a></div>`}</section>`;
+  return `<section class="page-intro"><span class="eyebrow">YOUR ACTIVITY</span><h1>Verification history</h1><p>Only checks made on this device are listed. Your history is stored locally in this browser.</p></section>${renderScanStatistics()}<div class="history-toolbar"><label class="search-field">${icon("search", 17)}<input type="search" id="history-search" placeholder="Search products or codes" value="${escapeHtml(historySearchTerm)}" aria-label="Search verification history"/></label><label class="history-filter-label" for="history-status-filter">Result</label><select id="history-status-filter" class="history-filter"><option value="ALL" ${historyStatusFilter === "ALL" ? "selected" : ""}>All results</option><option value="AUTHENTIC" ${historyStatusFilter === "AUTHENTIC" ? "selected" : ""}>Authentic</option><option value="SUSPICIOUS" ${historyStatusFilter === "SUSPICIOUS" ? "selected" : ""}>Suspicious</option><option value="UNRECOGNISED" ${historyStatusFilter === "UNRECOGNISED" ? "selected" : ""}>Unrecognised</option></select></div><div class="notice-banner">${icon("shield", 18)}<p>History and activity counts stay in this browser; no customer identity or precise location is shared with other customers.</p></div><section class="panel history-panel" id="history-entries" aria-live="polite">${renderHistoryEntries()}</section>`;
 }
 
 function renderCompanies() {
-  const companies = [...new Set(data.products.map((product) => product.company))].sort();
-  return `<section class="page-intro"><span class="eyebrow">PRODUCT DIRECTORY</span><h1>Companies</h1><p>Company names shown here are taken from the local demonstration catalogue.</p></section><div class="notice-banner">${icon("shield", 18)}<p>These are sample records only. VeriSure is not connected to an official company or product register.</p></div>${companies.length ? `<div class="company-grid">${companies.map((company) => `<article class="company-card"><span class="company-icon">${icon("box", 21)}</span><span class="company-sample">SAMPLE LISTING</span><h2>${escapeHtml(company)}</h2><p>${data.products.filter((product) => product.company === company).length} sample product record(s)</p></article>`).join("")}</div>` : `<div class="empty-state"><h2>No companies listed</h2><p>Company information will appear here when available.</p></div>`}`;
+  if (companiesLoading) return `<section class="page-intro"><span class="eyebrow">COMPANY DIRECTORY</span><h1>Companies</h1><p>Discover registered companies and choose which ones to follow.</p></section><div class="empty-state panel" role="status">Loading registered companies…</div>`;
+  const cards = companyDirectory.map((company) => {
+    const followed = followedCompanyIds.has(company.id);
+    const logoUrl = safeProductImageUrl(company.logo_url);
+    return `<article class="company-card">${logoUrl ? `<img class="company-logo" src="${escapeHtml(logoUrl)}" alt="" loading="lazy"/>` : `<span class="company-icon">${icon("box", 21)}</span>`}<span class="eyebrow">REGISTERED COMPANY</span><h2>${escapeHtml(company.name)}</h2><p>${escapeHtml(company.description || "Company information is available from the registered directory.")}</p><small>${formatNumber(company.product_count)} registered product(s)</small>${safeProductImageUrl(company.website_url) ? `<a class="text-link company-site" href="${escapeHtml(company.website_url)}" target="_blank" rel="noopener noreferrer">Company website</a>` : ""}${authUser ? `<button class="button ${followed ? "button-secondary" : "button-primary"} button-small" type="button" data-action="toggle-company-follow" data-id="${escapeHtml(company.id)}" aria-pressed="${followed}">${followed ? "Following" : "Follow company"}</button>` : `<a class="button button-secondary button-small" href="#/login" data-view="login">Sign in to follow</a>`}</article>`;
+  }).join("");
+  return `<section class="page-intro"><span class="eyebrow">COMPANY DIRECTORY</span><h1>Companies</h1><p>Discover registered companies and follow their updates. Product announcements are sent only when you have opted in to marketing notifications.</p></section>${companiesError ? `<div class="notice-banner" role="alert">${icon("shield", 18)}<p>${escapeHtml(companiesError)}</p></div>` : ""}${companiesError ? "" : cards ? `<section class="company-grid">${cards}</section>` : `<div class="empty-state panel"><span class="empty-icon">${icon("box", 23)}</span><h2>No registered companies available</h2><p>Company listings will appear here when registered companies are published.</p></div>`}`;
 }
 
 function renderNotifications() {
-  return `<section class="page-intro"><span class="eyebrow">UPDATES</span><h1>Notifications</h1><p>Important updates about your VeriSure activity will appear here.</p></section><div class="empty-state panel"><span class="empty-icon">${icon("bell", 24)}</span><h2>You’re all caught up</h2><p>There are no notifications right now.</p></div>`;
+  if (!authUser) {
+    return `<section class="page-intro"><span class="eyebrow">CUSTOMER UPDATES</span><h1>Notifications</h1><p>Your private notification centre is available when you sign in.</p></section><div class="empty-state panel"><span class="empty-icon">${icon("bell", 24)}</span><h2>Sign in to view your notifications</h2><p>Follow companies and manage notification preferences from your customer account.</p><a class="button button-primary" href="#/login" data-view="login">Sign in</a></div>`;
+  }
+  const entries = customerNotifications.map((item) => {
+    const kind = item.kind === "VERIFICATION_ALERT" ? "VERIFICATION ALERT" : item.kind === "NEW_PRODUCT" ? "NEW PRODUCT" : "COMPANY UPDATE";
+    const revisit = item.kind === "VERIFICATION_ALERT" ? `<a class="text-link" href="#/verification-history" data-view="history">Review verification history</a>` : `<a class="text-link" href="#/companies" data-view="companies">View companies</a>`;
+    return `<article class="notification-entry ${item.is_read ? "" : "unread"}"><span class="notification-type">${escapeHtml(kind)}</span><time datetime="${escapeHtml(item.created_at)}">${new Date(item.created_at).toLocaleString()}</time><h2>${escapeHtml(item.title)}</h2><p>${escapeHtml(item.body)}</p><div class="notification-actions">${revisit}${item.is_read ? `<span class="notification-read-label">Read</span>` : `<button class="text-button" type="button" data-action="mark-notification-read" data-id="${escapeHtml(item.id)}">Mark as read</button>`}</div></article>`;
+  }).join("");
+  return `<section class="page-intro page-intro-actions"><div><span class="eyebrow">CUSTOMER UPDATES</span><h1>Notifications</h1><p>Company updates and important verification alerts sent to your account.</p></div>${notificationUnreadCount ? `<button class="button button-secondary" type="button" data-action="mark-all-notifications-read">Mark all read</button>` : ""}</section>${notificationPreferencesError ? `<div class="notice-banner" role="alert">${icon("shield", 18)}<p>${escapeHtml(notificationPreferencesError)}</p></div>` : ""}${notificationsError ? `<div class="notice-banner" role="alert">${icon("shield", 18)}<p>${escapeHtml(notificationsError)}</p></div>` : notificationsLoading ? `<div class="empty-state panel" role="status">Loading your notifications…</div>` : entries ? `<section class="notification-list">${entries}</section>` : `<div class="empty-state panel"><span class="empty-icon">${icon("bell", 24)}</span><h2>No notifications yet</h2><p>Follow companies and enable in-app updates to receive company news. Suspicious repeat verification checks may also appear here.</p><a class="button button-secondary" href="#/companies" data-view="companies">Discover companies</a></div>`}`;
+}
+
+async function loadCustomerNotifications() {
+  if (notificationsLoading) return;
+  if (!supabase) {
+    notificationsError = "Announcements are unavailable until the VeriSure backend is configured.";
+    if (activeView === "notifications") render();
+    return;
+  }
+  if (!authUser) {
+    customerNotifications = [];
+    notificationUnreadCount = 0;
+    notificationsError = "";
+    if (activeView === "notifications") render();
+    return;
+  }
+  notificationsLoading = true;
+  if (activeView === "notifications") render();
+  try {
+    const [notificationsResult, unreadResult] = await Promise.all([
+      supabase
+        .from("customer_notifications")
+        .select("id,kind,title,body,company_id,product_id,is_marketing,is_read,created_at")
+        .eq("user_id", authUser.id)
+        .order("created_at", { ascending: false })
+        .limit(100),
+      supabase
+        .from("customer_notifications")
+        .select("id", { count: "exact", head: true })
+        .eq("user_id", authUser.id)
+        .eq("is_read", false)
+    ]);
+    if (notificationsResult.error) throw notificationsResult.error;
+    if (unreadResult.error) throw unreadResult.error;
+    const notifications = notificationsResult.data;
+    if (!Array.isArray(notifications)) throw new Error("The notification service returned an invalid response.");
+    customerNotifications = notifications;
+    notificationUnreadCount = unreadResult.count || 0;
+    notificationsError = "";
+  } catch (error) {
+    console.error("Could not load customer notifications.", error);
+    notificationsError = "Your notifications are temporarily unavailable. Confirm the customer-engagement migration is applied.";
+  } finally {
+    notificationsLoading = false;
+    if (activeView === "notifications") render();
+    else updateNotificationBadge();
+  }
+}
+
+async function loadCompanyDirectory() {
+  if (companiesLoading) return;
+  if (!supabase) {
+    companiesError = "The registered company directory is unavailable until the VeriSure backend is configured.";
+    if (["companies", "profile"].includes(activeView)) render();
+    return;
+  }
+  companiesLoading = true;
+  companiesError = "";
+  if (["companies", "profile"].includes(activeView)) render();
+  try {
+    const [{ data: companies, error: companiesQueryError }, followsResult] = await Promise.all([
+      supabase.rpc("get_company_directory"),
+      authUser
+        ? supabase.from("company_follows").select("company_id")
+        : Promise.resolve({ data: [], error: null })
+    ]);
+    if (companiesQueryError) throw companiesQueryError;
+    if (followsResult.error) throw followsResult.error;
+    if (!Array.isArray(companies) || !Array.isArray(followsResult.data)) {
+      throw new Error("The company directory returned an invalid response.");
+    }
+    companyDirectory = companies;
+    followedCompanyIds = new Set(followsResult.data.map((follow) => follow.company_id));
+  } catch (error) {
+    console.error("Could not load the registered company directory.", error);
+    companiesError = "The registered company directory is temporarily unavailable.";
+  } finally {
+    companiesLoading = false;
+    if (["companies", "profile"].includes(activeView)) render();
+  }
+}
+
+async function toggleCompanyFollow(button) {
+  if (!supabase || !authUser) {
+    showToast("Sign in to follow companies.");
+    return;
+  }
+  const companyId = button.dataset.id;
+  const wasFollowing = followedCompanyIds.has(companyId);
+  button.disabled = true;
+  try {
+    const result = wasFollowing
+      ? await supabase.from("company_follows").delete().eq("company_id", companyId).eq("user_id", authUser.id)
+      : await supabase.from("company_follows").insert({ company_id: companyId, user_id: authUser.id });
+    if (result.error) throw result.error;
+    if (wasFollowing) followedCompanyIds.delete(companyId);
+    else followedCompanyIds.add(companyId);
+    showToast(wasFollowing ? "Company unfollowed." : "Company followed.");
+    render();
+  } catch (error) {
+    console.error("Could not update the followed companies.", error);
+    showToast(error.message || "Company follow settings could not be updated.");
+  } finally {
+    if (button.isConnected) button.disabled = false;
+  }
+}
+
+async function markCustomerNotificationsRead(notificationId = "") {
+  if (!supabase || !authUser) return;
+  try {
+    let query = supabase.from("customer_notifications").update({ is_read: true }).eq("user_id", authUser.id);
+    if (notificationId) query = query.eq("id", notificationId);
+    const { error } = await query;
+    if (error) throw error;
+    await loadCustomerNotifications();
+  } catch (error) {
+    console.error("Could not update notification read status.", error);
+    showToast(error.message || "Notification status could not be updated.");
+  }
+}
+
+async function loadNotificationPreferencesForForm() {
+  if (!supabase || !authUser) return;
+  const { data: preferences, error } = await supabase
+    .from("customer_notification_preferences")
+    .select("marketing_enabled,verification_alerts_enabled,location_intelligence_enabled")
+    .eq("user_id", authUser.id)
+    .maybeSingle();
+  if (error) throw error;
+  notificationPreferences = preferences || {
+    marketing_enabled: false,
+    verification_alerts_enabled: true,
+    location_intelligence_enabled: false
+  };
+}
+
+async function handleNotificationPreferencesSubmit(form) {
+  if (!supabase || !authUser) return;
+  setFormBusy(form, true);
+  try {
+    const values = new FormData(form);
+    const { error } = await supabase.rpc("update_customer_notification_preferences", {
+      p_marketing_enabled: Boolean(values.get("marketingEnabled")),
+      p_verification_alerts_enabled: Boolean(values.get("verificationAlertsEnabled")),
+      p_location_intelligence_enabled: Boolean(values.get("locationIntelligenceEnabled"))
+    });
+    if (error) throw error;
+    await loadNotificationPreferencesForForm();
+    notificationPreferencesError = "";
+    setAuthMessage("notification-preferences-message", "Notification preferences saved.", "success");
+  } catch (error) {
+    console.error("Could not save notification preferences.", error);
+    setAuthMessage("notification-preferences-message", error.message || "Notification preferences could not be saved.");
+  } finally {
+    setFormBusy(form, false);
+  }
+}
+
+async function handleEnquirySubmit(form) {
+  if (!supabase || !authUser) {
+    setAuthMessage("enquiry-message", "Sign in before submitting an enquiry.");
+    return;
+  }
+  const values = new FormData(form);
+  setFormBusy(form, true);
+  try {
+    const { error } = await supabase.rpc("submit_customer_enquiry", {
+      p_customer_name: String(values.get("name") || "").trim(),
+      p_customer_email: String(values.get("email") || "").trim().toLowerCase(),
+      p_subject: String(values.get("subject") || "").trim(),
+      p_message: String(values.get("message") || "").trim()
+    });
+    if (error) throw error;
+    form.reset();
+    setAuthMessage("enquiry-message", "Your enquiry was sent securely to the VeriSure support team.", "success");
+  } catch (error) {
+    console.error("Could not submit the customer enquiry.", error);
+    setAuthMessage("enquiry-message", error.message || "Your enquiry could not be submitted.");
+  } finally {
+    setFormBusy(form, false);
+  }
+}
+
+async function prepareReportPhoto(file) {
+  if (!file) return null;
+  if (!["image/jpeg", "image/png", "image/webp"].includes(file.type) || file.size > 5 * 1024 * 1024) {
+    throw new Error("Choose a JPEG, PNG or WebP photograph no larger than 5 MB.");
+  }
+  if (typeof createImageBitmap !== "function") {
+    throw new Error("This browser cannot safely remove photograph metadata. Submit the report without an image.");
+  }
+  const bitmap = await createImageBitmap(file);
+  try {
+    const scale = Math.min(1, 1600 / Math.max(bitmap.width, bitmap.height));
+    const canvas = document.createElement("canvas");
+    canvas.width = Math.max(1, Math.round(bitmap.width * scale));
+    canvas.height = Math.max(1, Math.round(bitmap.height * scale));
+    const context = canvas.getContext("2d");
+    if (!context) throw new Error("The photograph could not be prepared for private upload.");
+    context.drawImage(bitmap, 0, 0, canvas.width, canvas.height);
+    const blob = await new Promise((resolve) => canvas.toBlob(resolve, "image/jpeg", 0.82));
+    if (!blob) throw new Error("The photograph could not be prepared for private upload.");
+    return new File([blob], `report-${crypto.randomUUID()}.jpg`, { type: "image/jpeg" });
+  } finally {
+    bitmap.close?.();
+  }
+}
+
+async function handleCounterfeitReportSubmit(form) {
+  if (!supabase || !authUser) {
+    setAuthMessage("report-message", "Sign in before submitting a counterfeit report.");
+    return;
+  }
+  const values = new FormData(form);
+  const productName = String(values.get("productName") || "").trim();
+  const rawCode = String(values.get("verificationCode") || "").trim();
+  const code = rawCode ? normalizeVerificationCode(rawCode) : "";
+  const description = String(values.get("description") || "").trim();
+  if (rawCode && !isValidVerificationCode(code)) {
+    setAuthMessage("report-message", "Enter a valid code using 6–80 letters, numbers, or hyphens.");
+    return;
+  }
+  setFormBusy(form, true);
+  let uploadedPath = "";
+  try {
+    const photo = await prepareReportPhoto(values.get("photo"));
+    if (photo) {
+      uploadedPath = `${authUser.id}/${crypto.randomUUID()}.jpg`;
+      const { error: uploadError } = await supabase.storage
+        .from("customer-reports")
+        .upload(uploadedPath, photo, { contentType: photo.type, upsert: false });
+      if (uploadError) throw uploadError;
+    }
+    const { error } = await supabase.rpc("submit_counterfeit_report", {
+      p_product_name: productName,
+      p_verification_code: code || null,
+      p_description: description,
+      p_photo_path: uploadedPath || null
+    });
+    if (error) throw error;
+    form.reset();
+    pendingReport = { productName: "", code: "" };
+    setAuthMessage("report-message", "Your report was submitted privately for administrator review.", "success");
+  } catch (error) {
+    console.error("Could not submit the counterfeit report.", error);
+    if (uploadedPath) {
+      const { error: cleanupError } = await supabase.storage.from("customer-reports").remove([uploadedPath]);
+      if (cleanupError) {
+        console.error("The unlinked report photograph could not be removed.", cleanupError);
+        setAuthMessage("report-message", `${error.message || "The report could not be submitted."} The uploaded photo also needs administrator cleanup.`);
+        return;
+      }
+    }
+    setAuthMessage("report-message", error.message || "Your report could not be submitted.");
+  } finally {
+    setFormBusy(form, false);
+  }
 }
 
 function renderHelp() {
-  return `<section class="page-intro"><span class="eyebrow">SUPPORT & INFORMATION</span><h1>Help Centre</h1><p>Useful information for checking product details and using VeriSure.</p></section><section class="help-grid"><article class="help-content-card"><span class="step-icon">${icon("scan", 21)}</span><h2>How do I verify a product?</h2><p>Choose “Verify Product”, allow camera access to scan a QR code, or enter the code printed on the product label.</p></article><article class="help-content-card"><span class="step-icon">${icon("shield", 21)}</span><h2>What does a code match mean?</h2><p>A match means the entered code exists in the sample records available to this demonstration. It does not prove a product is genuine, registered, or safe.</p></article><article class="help-content-card"><span class="step-icon">${icon("calendar", 21)}</span><h2>Where is my verification history stored?</h2><p>Checks are saved in your browser on this device. They are not uploaded or synced to an account.</p></article><article class="help-content-card"><span class="step-icon">${icon("user", 21)}</span><h2>Can I change how VeriSure looks?</h2><p>Yes. Open My Profile to choose light mode, dark mode, or your device’s system setting.</p></article></section><section class="contact-card"><div><span class="eyebrow">CONTACT & ABOUT</span><h2>About VeriSure</h2><p>VeriSure is an independent prototype exploring product information and consumer trust. It is not an official regulatory service.</p><p>Contact details are not configured for this prototype. For product safety concerns, contact the manufacturer or the relevant local authority directly.</p></div></section>`;
+  const name = authProfile ? `${authProfile.first_name} ${authProfile.last_name}`.trim() : "";
+  const email = authUser?.email || "";
+  const gatedForm = (form) => authUser ? form : `<div class="auth-inline-note"><p>Sign in to securely submit a support request.</p><a href="#/login" data-view="login">Sign in to continue</a></div>`;
+  return `<section class="page-intro"><span class="eyebrow">SUPPORT & INFORMATION</span><h1>Help Centre</h1><p>Guidance for checking products, understanding results and contacting the VeriSure support team.</p></section>
+    <section class="help-grid"><article class="help-content-card"><span class="step-icon">${icon("scan", 21)}</span><h2>How do I verify a product?</h2><p>Choose Verify Product, allow camera access when prompted, or enter the code printed on the label. The code is checked against the registered backend.</p></article><article class="help-content-card"><span class="step-icon">${icon("shield", 21)}</span><h2>How should I interpret results?</h2><p>AUTHENTIC means the code is registered and has not previously been used. SUSPICIOUS means repeat use or a flag was found. UNRECOGNISED means there is no active registered match. None proves the physical item is genuine or safe.</p></article><article class="help-content-card"><span class="step-icon">${icon("calendar", 21)}</span><h2>What if a result looks suspicious?</h2><p>Compare the details and packaging, avoid relying on a copied code, and submit a counterfeit report with the information available. Contact the manufacturer or relevant authority about urgent safety risks.</p></article><article class="help-content-card"><span class="step-icon">${icon("user", 21)}</span><h2>How do I manage my account?</h2><p>My Profile lets you update personal details, change your password, manage notification and privacy settings, and request account deletion.</p></article></section>
+    <section class="contact-card help-section" id="contact"><div><span class="eyebrow">CONTACT & ABOUT</span><h2>Contact VeriSure</h2><p>Use this private support form to send an enquiry. It is available to signed-in customers. No support email or postal contact has been configured for this prototype.</p>${gatedForm(`<form id="customer-enquiry-form" class="auth-form"><div class="form-row"><label>Name<input name="name" required maxlength="160" autocomplete="name" value="${escapeHtml(name)}"/></label><label>Email<input name="email" type="email" required maxlength="254" autocomplete="email" value="${escapeHtml(email)}"/></label></div><label>Subject<input name="subject" required maxlength="180"/></label><label>Message<textarea name="message" required maxlength="8000" rows="5"></textarea></label><p class="field-help">Your name, email and message are visible to authorised support administrators.</p><div class="auth-message" id="enquiry-message" role="status" aria-live="polite"></div><button class="button button-primary" type="submit">Submit enquiry</button></form>`)}</div></section>
+    <section class="contact-card help-section"><div><span class="eyebrow">COUNTERFEIT REPORT</span><h2>Report a suspicious product</h2><p>Reports are private to you and authorised administrators. Verification codes are stored as a one-way digest; photos are uploaded to private storage.</p>${gatedForm(`<form id="counterfeit-report-form" class="auth-form"><label>Product name<input name="productName" required maxlength="160" value="${escapeHtml(pendingReport.productName)}"/></label><label>Verification code (optional)<input name="verificationCode" maxlength="80" autocomplete="off" value="${escapeHtml(pendingReport.code)}"/></label><label>Describe the issue<textarea name="description" required maxlength="8000" rows="5"></textarea></label><label>Photograph (optional)<input name="photo" type="file" accept="image/jpeg,image/png,image/webp"/></label><p class="field-help">Images are resized and metadata is removed before upload. Maximum original image size: 5 MB.</p><div class="auth-message" id="report-message" role="status" aria-live="polite"></div><button class="button button-primary" type="submit">Submit counterfeit report</button></form>`)}</div></section>
+    <section class="contact-card help-section"><div><span class="eyebrow">FREQUENTLY ASKED QUESTIONS</span><h2>More guidance</h2><details><summary>Does an AUTHENTIC result prove my product is genuine?</summary><p>No. It confirms that a code matched a registered record and had no earlier recorded use. A copied label can be scanned first; compare the physical product and contact the manufacturer if unsure.</p></details><details><summary>Does the location shown to administrators identify where the product was made?</summary><p>No. VeriSure may record an approximate country reported by the network edge for a verification request. It is not the product's manufacturing location and may not identify a customer's actual location.</p></details><details><summary>Who can see my enquiry or report?</summary><p>You can access your own submissions; only authorised administrators can review support cases. Other customers cannot see them.</p></details><p>VeriSure is an independent prototype and is not an official regulatory service. No legal identity, postal address or regulator endorsement is claimed.</p></div></section>`;
+}
+
+function renderPrivacyPolicy() {
+  return `<section class="page-intro"><span class="eyebrow">OWNER / LEGAL REVIEW REQUIRED</span><h1>Privacy Policy (draft)</h1><p>This draft describes current application behavior. It is not legal advice or a claim of regulatory approval.</p></section><article class="legal-document">
+    <h2>Who operates VeriSure</h2><p>The legal identity and contact address of the platform operator have not been supplied. The owner must add these details and confirm controller and processor roles before public launch. No company address or regulatory approval is implied here.</p>
+    <h2>Information collected</h2><ul>
+      <li>Account data: email, password credential managed by Supabase Auth, name, optional phone number, accepted-terms record, and optional marketing-consent choice.</li>
+      <li>Verification data: result, time, linked product/code record where available, and account ID when signed in. Raw codes are not stored in the verification ledger.</li>
+      <li>Security data: the verification service uses the network address transiently to create an HMAC rate-limit key; the application stores the digest, not the raw address, and attempts to remove keys older than one day. Hosting providers may process network data under their own policies.</li>
+      <li>Optional location data: if you are signed in and explicitly enable the setting, a valid two-letter country code supplied by the edge network may be stored with a verification record for up to 365 days. No precise location is collected by this feature.</li>
+      <li>Engagement data: followed company IDs, notification preferences, and private in-app notices.</li>
+      <li>Support data: enquiry name, email, subject and message; counterfeit report product name, issue description, optional one-way code hash, private photo path and case status.</li>
+      <li>Browser data: Supabase authentication session storage, appearance preference, local verification history and preview records, and cookie/storage choices. These browser histories are not uploaded by the local-history feature.</li>
+    </ul>
+    <h2>Why information is used</h2><p>Data supports authentication, customer support, report investigation, code checks, repeat-use detection, consented in-app company announcements, safety alerts and account settings. Company marketing notices require both marketing consent and an enabled notification preference. This implementation does not send marketing email and does not load an analytics or advertising tracker.</p>
+    <h2>Storage and access</h2><p>Account, case, notification and verification records are stored in the Supabase project configured by the operator. Row Level Security limits customer records to their owner and administrator access to provisioned roles. Catalog images are public; counterfeit report photographs are stored in a private bucket and served to administrators through short-lived signed links. The owner must disclose the chosen hosting region, subprocessors and any international transfers before launch.</p>
+    <h2>Location and verification patterns</h2><p>Coarse country data is recorded only for signed-in customers who opt in, when the network edge supplies a valid country header. Verification events can also be used to identify repeated code activity. A network country is approximate; it is not evidence of a customer's precise location or where a product was manufactured.</p>
+    <h2>Retention and deletion</h2><p>Verification records and in-app notifications are retained for 365 days; resolved enquiries and counterfeit reports are eligible for deletion after 365 days. Open cases remain until resolved. Administrator audit records are retained for two years. The owner must schedule both database retention and private-photo cleanup. Account deletion removes the Auth account, profile, follows, preferences, enquiries, reports and personal notifications; associated photos are removed or queued for private-storage cleanup. Provider logs and backups may have separate retention windows that the owner must verify.</p>
+    <h2>Your choices and rights</h2><p>You may update profile details, withdraw optional marketing consent, change notification, location and browser-storage preferences, unfollow companies, read your notices, submit an access/correction request through Help, or delete your account in My Profile. Some data-rights requests need owner review and are not an automated export feature. Applicable rights may include access, correction, erasure, restriction, objection and complaint to the relevant authority. Applicable requirements, including the Nigeria Data Protection Act 2023 where relevant, require owner and qualified legal review.</p>
+    <h2>Contact and changes</h2><p>No privacy email or postal address is configured. Use the signed-in Help Centre enquiry form; the operator must replace this placeholder with a monitored privacy contact before launch. The owner should publish material policy changes and obtain any required renewed consent.</p>
+  </article>`;
+}
+
+function renderTermsAndConditions() {
+  return `<section class="page-intro"><span class="eyebrow">OWNER / LEGAL REVIEW REQUIRED</span><h1>Terms and Conditions (draft)</h1><p>Draft terms for owner and qualified legal review. They have not been approved by counsel.</p></section><article class="legal-document">
+    <h2>Using VeriSure</h2><p>Use the service lawfully, provide accurate information, and do not interfere with the platform, attempt unauthorised access, submit malicious files, abuse verification or reporting forms, or use another person's account. The operator may restrict access to protect the service or investigate suspected misuse.</p>
+    <h2>Accounts</h2><p>Keep your sign-in credentials private, use accurate account details, and tell the operator through Help if you suspect account misuse. You are responsible for activity performed through your account, subject to applicable law. Administrator access is separately provisioned by the platform owner and is not a customer setting.</p>
+    <h2>Verification limitations</h2><p>Results depend on registered product information, submitted codes, the security and availability of the verification system, and the accuracy of operator-supplied records. AUTHENTIC means only that a code matched an eligible registered record under current rules. A copied QR label may be scanned first. Results do not certify a physical item, its safety, regulatory status, source, or manufacturing location. Check the physical packaging and consult the manufacturer or relevant authority where needed.</p>
+    <h2>Reports and enquiries</h2><p>Submit truthful, relevant information and only photographs you are authorised to share. Do not include unnecessary sensitive information. Reports are private submissions for investigation, not public accusations or findings. Do not use the report process to harass, defame or knowingly submit false information. The operator may review, retain, correct or remove submissions under applicable law and the published retention schedule.</p>
+    <h2>Platform limitations</h2><p>VeriSure is an independent prototype, not a regulator or emergency, medical, safety or regulatory service. Features may be unavailable, incomplete or changed. Do not rely on a verification result as the sole basis for a safety decision. Live operation depends on configured external services, accurate company registrations and appropriate maintenance. No warranty or liability term is asserted in this draft; qualified counsel must prepare those terms.</p>
+    <h2>Contact and disputes</h2><p>The operator's legal identity, governing-law choice, dispute process and contact details have not been supplied. These draft terms must not be used in production until the owner and qualified counsel complete those details. Signed-in customers can currently submit an enquiry through the Help Centre.</p>
+  </article>`;
 }
 
 function renderProfile() {
@@ -464,6 +861,7 @@ function renderProfile() {
 
   const phone = authProfile.phone_e164 || authUser.phone || "";
   const emailVerified = Boolean(authUser.email_confirmed_at || authUser.confirmed_at);
+  const followedCompanies = companyDirectory.filter((company) => followedCompanyIds.has(company.id));
   return `<section class="page-intro"><span class="eyebrow">CUSTOMER ACCOUNT</span><h1>My Profile</h1><p>Review and update your account information and security settings.</p></section>
     ${authProfileError ? `<div class="auth-message error" role="alert">${escapeHtml(authProfileError)}</div>` : ""}
     <section class="panel account-summary"><span class="profile-avatar">${icon("user", 20)}</span><div><h2>${escapeHtml(`${authProfile.first_name} ${authProfile.last_name}`.trim())}</h2><p>${escapeHtml(authUser.email || "")}</p></div><span class="verification-badge ${emailVerified ? "verified" : "unverified"}">${emailVerified ? "Email verified" : "Email not verified"}</span></section>
@@ -472,10 +870,11 @@ function renderProfile() {
     <section class="panel account-section"><div class="account-section-heading"><h2>Personal information</h2><p>Phone numbers are stored in international E.164 format.</p></div><form id="profile-form" class="auth-form">
       <div class="form-row"><label>First name<input name="firstName" required maxlength="80" autocomplete="given-name" value="${escapeHtml(authProfile.first_name)}"/></label><label>Last name<input name="lastName" required maxlength="80" autocomplete="family-name" value="${escapeHtml(authProfile.last_name)}"/></label></div>
       ${renderPhoneFields("profile-phone", phone)}
-      <label class="consent-option"><input type="checkbox" name="marketingConsent" ${authProfile.marketing_consent ? "checked" : ""}/> <span>Send me optional VeriSure product announcements and updates.</span></label>
+      <label class="consent-option"><input type="checkbox" name="marketingConsent" ${authProfile.marketing_consent ? "checked" : ""}/> <span>I consent to optional in-app product and company announcements. This choice is optional and can be withdrawn.</span></label>
       <p class="phone-status">${authProfile.phone_verified_at ? "Phone verified" : "Phone not verified"}${authFeatures.phoneOtp ? "" : " · SMS verification is not configured."}</p>
       <div class="auth-message" id="profile-message" role="status" aria-live="polite"></div><button class="button button-primary" type="submit">Save profile</button>
     </form>${pendingPhone && authFeatures.phoneOtp ? `<form id="phone-otp-form" class="auth-form otp-form"><label for="phone-otp">SMS verification code</label><input id="phone-otp" name="token" inputmode="numeric" autocomplete="one-time-code" required minlength="6" maxlength="8"/><p class="field-help">Enter the code sent to ${escapeHtml(pendingPhone)}.</p><div class="auth-message" id="phone-otp-message" role="status" aria-live="polite"></div><button class="button button-secondary" type="submit">Verify phone</button></form>` : ""}</section>
+    <section class="panel account-section"><div class="account-section-heading"><h2>Notification and privacy preferences</h2><p>Company updates are in-app only and require both marketing consent and this preference. Safety alerts are service messages; coarse country data is optional.</p></div>${notificationPreferencesError ? `<div class="auth-message error" role="alert">${escapeHtml(notificationPreferencesError)}</div>` : ""}<form id="notification-preferences-form" class="auth-form"><label class="consent-option"><input type="checkbox" name="marketingEnabled" ${notificationPreferences.marketing_enabled ? "checked" : ""} ${authProfile.marketing_consent ? "" : "disabled"}/> <span>Show new product and company announcements from companies I follow.</span></label>${!authProfile.marketing_consent ? `<p class="field-help">First opt in to optional announcements in Personal information, then save preferences here.</p>` : ""}<label class="consent-option"><input type="checkbox" name="verificationAlertsEnabled" ${notificationPreferences.verification_alerts_enabled ? "checked" : ""}/> <span>Show important suspicious-verification alerts.</span></label><label class="consent-option"><input type="checkbox" name="locationIntelligenceEnabled" ${notificationPreferences.location_intelligence_enabled ? "checked" : ""}/> <span>Allow approximate country-level verification data for aggregated security analysis. No raw IP or precise location is stored.</span></label><div class="auth-message" id="notification-preferences-message" role="status" aria-live="polite"></div><button class="button button-secondary" type="submit">Save preferences</button></form><div class="followed-companies-settings"><h3>Followed companies</h3>${followedCompanies.length ? `<ul>${followedCompanies.map((company) => `<li>${escapeHtml(company.name)}</li>`).join("")}</ul>` : `<p>No companies followed yet.</p>`}<a class="text-link" href="#/companies" data-view="companies">Discover and manage companies</a></div></section>
     <section class="panel account-section"><div class="account-section-heading"><h2>Change email address</h2><p>We’ll keep your current email until you confirm the new address.</p></div><form id="change-email-form" class="auth-form"><label>New email<input type="email" name="email" required autocomplete="email"/></label><label>Confirm new email<input type="email" name="confirmEmail" required autocomplete="email"/></label><div class="auth-message" id="email-change-message" role="status" aria-live="polite"></div><button class="button button-secondary" type="submit" ${!authFeatures.emailDelivery ? "disabled" : ""}>Update email</button></form>${!authFeatures.emailDelivery ? `<p class="field-help">Email delivery is disabled until SMTP is configured and tested.</p>` : ""}</section>
     <section class="panel account-section"><div class="account-section-heading"><h2>Change password</h2><p>Choose a new password with at least 12 characters, including upper- and lowercase letters and a number.</p></div><form id="change-password-form" class="auth-form"><label>New password<input type="password" name="password" required minlength="12" autocomplete="new-password"/></label><label>Confirm new password<input type="password" name="confirmPassword" required minlength="12" autocomplete="new-password"/></label><div class="auth-message" id="password-change-message" role="status" aria-live="polite"></div><button class="button button-secondary" type="submit">Change password</button></form></section>
     <section class="panel account-section account-danger"><div class="account-section-heading"><h2>Delete account</h2><p>Deletion removes your VeriSure Auth account and profile. This cannot be undone.</p></div><button class="button button-danger" type="button" data-action="confirm-delete-account">Request account deletion</button></section>
@@ -642,6 +1041,16 @@ function navigateToView(view) {
   const destination = `#${viewPaths[view]}`;
   if (window.location.hash !== destination) window.location.hash = destination;
   render();
+  loadViewData(view);
+}
+
+function loadViewData(view) {
+  if (view === "notifications") void loadCustomerNotifications();
+  if (view === "companies") void loadCompanyDirectory();
+  if (view === "profile" && authUser) {
+    void loadNotificationPreferences(authUser.id);
+    void loadCompanyDirectory();
+  }
 }
 
 function isAuthEntryView(view) {
@@ -671,11 +1080,21 @@ function handleAuthState(event, session) {
   pendingPhone = "";
 
   if (!authUser) {
+    customerNotifications = [];
+    notificationUnreadCount = 0;
+    notificationPreferences = {
+      marketing_enabled: false,
+      verification_alerts_enabled: true,
+      location_intelligence_enabled: false
+    };
+    followedCompanyIds = new Set();
+    updateNotificationBadge();
     if (["profile", "completeProfile", "resetPassword"].includes(activeView)) {
       activeView = "login";
       window.location.hash = `#${viewPaths.login}`;
     }
     render();
+    loadViewData(activeView);
     return;
   }
 
@@ -686,6 +1105,8 @@ function handleAuthState(event, session) {
 
   render();
   const userId = authUser.id;
+  loadViewData(activeView);
+  void loadCustomerNotifications();
   window.setTimeout(() => { void loadCustomerProfile(userId); }, 0);
 }
 
@@ -709,6 +1130,7 @@ async function loadCustomerProfile(userId) {
     return;
   }
   authProfile = customerProfile;
+  void loadNotificationPreferences(userId);
   if (!customerProfile.terms_accepted_at || !customerProfile.first_name || !customerProfile.last_name) {
     navigateToView("completeProfile");
     return;
@@ -726,7 +1148,31 @@ async function loadCustomerProfile(userId) {
   render();
 }
 
+async function loadNotificationPreferences(userId) {
+  if (!supabase || authUser?.id !== userId) return;
+  const { data: preferences, error } = await supabase
+    .from("customer_notification_preferences")
+    .select("marketing_enabled,verification_alerts_enabled,location_intelligence_enabled")
+    .eq("user_id", userId)
+    .maybeSingle();
+  if (authUser?.id !== userId) return;
+  if (error) {
+    console.error("Could not load notification preferences.", error);
+    notificationPreferencesError = "Notification preferences are unavailable. Confirm the customer-engagement migration is applied.";
+  } else {
+    notificationPreferences = preferences || {
+      marketing_enabled: false,
+      verification_alerts_enabled: true,
+      location_intelligence_enabled: false
+    };
+    notificationPreferencesError = "";
+  }
+  if (activeView === "profile") render();
+}
+
 function initializeAuth() {
+  if (authInitialized) return;
+  authInitialized = true;
   if (!supabaseConfigured || !supabase) {
     authReady = true;
     return;
@@ -967,6 +1413,7 @@ async function handleProfileUpdate(form) {
   const lastName = String(values.get("lastName") || "").trim();
   const phone = getFormPhone(form);
   const phoneChanged = phone.phone !== (authProfile.phone_e164 || "");
+  const previousMarketingConsent = authProfile.marketing_consent;
   if (!firstName || !lastName) return setAuthMessage("profile-message", "Enter your first and last name.");
   if (phone.error) return setAuthMessage("profile-message", phone.error);
   setFormBusy(form, true);
@@ -984,6 +1431,13 @@ async function handleProfileUpdate(form) {
       .single();
     if (error) throw error;
     authProfile = updatedProfile;
+    if (!updatedProfile.marketing_consent) {
+      notificationPreferences = { ...notificationPreferences, marketing_enabled: false };
+    }
+    if (previousMarketingConsent !== updatedProfile.marketing_consent) {
+      void loadNotificationPreferences(authUser.id);
+    }
+    render();
     setAuthMessage("profile-message", "Your profile was updated.", "success");
 
     if (authFeatures.phoneOtp && phone.phone !== authUser.phone) {
@@ -1126,7 +1580,7 @@ function renderBatches() {
   });
   return `
     <div class="page-heading"><div><div class="eyebrow"><span class="eyebrow-dot"></span> PRODUCTION TRACEABILITY</div><h1>Batch records</h1><p class="page-subtitle">Every batch gets its own unique, scannable verification code.</p></div><button class="button button-primary" data-action="new-batch">${icon("plus", 18)} Create a batch</button></div>
-    <div class="demo-notice">${icon("shield", 18)}<span>Scanning a demo QR only checks this browser’s sample records. It does not confirm official registration, authenticity, or product safety.</span><button data-action="dismiss-notice" aria-label="Dismiss notice">${icon("close", 16)}</button></div>
+    <div class="demo-notice">${icon("shield", 18)}<span>Products and codes added here are local previews only. They are not registered in the backend and cannot produce an authentic verification result.</span><button data-action="dismiss-notice" aria-label="Dismiss notice">${icon("close", 16)}</button></div>
     <div class="list-toolbar"><div class="toolbar-count"><strong>${batches.length} batch records</strong><span>·</span><span>Unique code per batch</span></div><label class="search-field">${icon("search", 17)}<input type="search" id="batch-search" placeholder="Search batches..." value="${escapeHtml(searchTerm)}" aria-label="Search batches"/></label></div>
     <section class="panel registry-panel"><div class="registry-table-wrap"><table><thead><tr><th>PRODUCT</th><th>BATCH NUMBER</th><th>VERIFY CODE</th><th>UNITS</th><th>BEST BEFORE</th><th>SCANS</th><th>QR</th></tr></thead><tbody>${batches.length ? batches.map((batch) => { const product = getProduct(batch.productId); return `<tr><td><span class="table-product"><span class="table-thumb">${icon("box", 16)}</span><span><strong>${escapeHtml(product?.name || "Unknown product")}</strong><small>${escapeHtml(product?.regNo || "")}</small></span></span></td><td><span class="mono-code">${escapeHtml(batch.batchNo)}</span></td><td><span class="mono-code code-chip">${escapeHtml(batch.code)}</span></td><td>${formatNumber(batch.units)}</td><td>${formatDate(batch.expiry)}</td><td>${formatNumber(batch.scans || 0)}</td><td><button class="button button-quiet button-small" data-action="show-qr" data-id="${escapeHtml(batch.id)}">${icon("scan", 15)} View</button></td></tr>`; }).join("") : `<tr><td class="empty-cell" colspan="7">No batches match your search.</td></tr>`}</tbody></table></div></section>
     <div class="registry-footnote">${icon("layers", 16)} QR content contains a unique batch code. Protect the physical label to reduce copying.</div>
@@ -1136,16 +1590,16 @@ function renderBatches() {
 function renderVerify() {
   return `
     <section class="page-intro"><span class="eyebrow">CUSTOMER PRODUCT CHECK</span><h1>Verify a product</h1><p>Scan a product QR code or enter the verification code printed on its label.</p></section>
-    <div class="notice-banner">${icon("shield", 18)}<p><strong>Demo only.</strong> This page checks sample records saved in this browser. A match does not confirm official registration, authenticity, or product safety.</p></div>
+    <div class="notice-banner">${icon("shield", 18)}<p><strong>Verified by the backend.</strong> A valid code match does not prove that the physical product is genuine; copied QR codes can still be scanned.</p></div>
     <div class="verify-layout">
       <section class="panel verify-card"><div class="verify-card-head"><span class="verify-big-icon">${icon("scan", 25)}</span><div><h2>Verify a product</h2><p>Find the code printed beside the QR label.</p></div></div>
-        <button class="camera-view" id="camera-view" data-action="start-camera"><span class="camera-frame"><i></i><i></i><i></i><i></i><span>${icon("camera", 27)}</span></span><strong>Scan a QR code with your camera</strong><small>Camera scanning requires permission and a secure connection.</small></button>
+        <div class="camera-view" id="camera-view"><button class="camera-trigger" type="button" data-action="start-camera"><span class="camera-frame"><i></i><i></i><i></i><i></i><span>${icon("camera", 27)}</span></span><strong>Scan a QR code with your camera</strong><small>Camera permission is requested only when you start scanning.</small></button><p class="camera-instructions" id="camera-instructions" role="status" aria-live="polite">If camera access is unavailable, enter the printed code below.</p></div>
         <div class="or-divider"><span></span>OR ENTER CODE<span></span></div>
-        <form id="verify-form" class="code-form"><label for="verify-code">Product verification code</label><div class="code-input-wrap">${icon("scan", 18)}<input id="verify-code" name="code" placeholder="e.g. VS-PS-26-10482" autocomplete="off" required/><button type="submit" class="button button-primary">Check product ${icon("arrow", 15)}</button></div><small>Use the unique batch verification code on the label—not the registration reference.</small></form>
-        <div id="verification-result" aria-live="polite"></div>
+        <form id="verify-form" class="code-form"><label for="verify-code">Product verification code</label><div class="code-input-wrap">${icon("scan", 18)}<input id="verify-code" name="code" placeholder="Enter the code on the product" autocomplete="off" autocapitalize="characters" minlength="6" maxlength="80" required/><button type="submit" class="button button-primary">Check product ${icon("arrow", 15)}</button></div><small>Use the unique code on the product label. The code is checked by the VeriSure backend.</small></form>
+        <div id="verification-result" aria-live="polite">${activeVerificationResult ? renderVerificationResult(activeVerificationResult) : ""}</div>
       </section>
       <aside class="verify-side"><div class="how-card"><span class="how-kicker">HOW IT WORKS</span><h2>Three steps.<br/>More informed choices.</h2><div class="how-step"><span>01</span><div><strong>Find the label</strong><p>Look for the product’s QR code or verification code.</p></div></div><div class="how-step"><span>02</span><div><strong>Scan or enter it</strong><p>Use your phone camera or type the batch code.</p></div></div><div class="how-step"><span>03</span><div><strong>Review the details</strong><p>Compare the result with what’s printed on the package.</p></div></div></div>
-        <div class="consumer-caution">${icon("shield", 19)}<div><strong>Stay informed, stay cautious</strong><p>A copied code can still match. If details look wrong or you suspect a counterfeit, contact the manufacturer and NAFDAC directly.</p></div></div>
+        <div class="consumer-caution">${icon("shield", 19)}<div><strong>A code is not a physical seal</strong><p>A first scan can still use a copied QR code. Check the packaging and product details; contact the manufacturer or NAFDAC if something seems wrong.</p></div></div>
       </aside>
     </div>
   `;
@@ -1175,10 +1629,23 @@ function renderModal(content, title = "Dialog") {
 }
 
 function saveCookiePreferences() {
+  const analytics = Boolean(document.querySelector("#cookie-analytics")?.checked);
+  const marketing = Boolean(document.querySelector("#cookie-marketing")?.checked);
+  persistCookiePreferences(analytics, marketing);
+}
+
+function persistCookiePreferences(analytics, marketing) {
   try {
-    localStorage.setItem(COOKIE_KEY, "essential");
+    cookiePreferences = {
+      essential: true,
+      analytics,
+      marketing,
+      updated_at: new Date().toISOString()
+    };
+    localStorage.setItem(COOKIE_KEY, JSON.stringify(cookiePreferences));
     closeModal();
-    showToast("Cookie preferences saved.");
+    render();
+    showToast("Your privacy preferences were saved.");
   } catch (error) {
     console.error("Could not save cookie preferences.", error);
     showToast("Your browser could not save this preference.");
@@ -1193,9 +1660,9 @@ function openNewBatchModal(defaultMode = "new") {
       <label>Product action<select name="productMode" id="product-mode"><option value="new" ${defaultMode === "new" ? "selected" : ""}>Register a new product</option><option value="existing" ${defaultMode === "existing" ? "selected" : ""}>Add a batch to an existing product</option></select></label>
       <div id="new-product-fields">
         <div class="form-section-label">PRODUCT DETAILS</div>
-        <label>Product name<input name="name" placeholder="e.g. PureSpring Drinking Water" required maxlength="90"/></label>
+        <label>Product name<input name="name" placeholder="Product name" required maxlength="90"/></label>
         <div class="form-row"><label>Company name<input name="company" placeholder="Company or manufacturer" required maxlength="90"/></label><label>Category<select name="category"><option>Beverages</option><option>Food</option><option>Cosmetics</option><option>Medicines</option><option>Household</option><option>Other</option></select></label></div>
-        <label>Registration reference <span class="label-hint">Use a placeholder for this demo</span><input name="regNo" placeholder="e.g. NAFDAC-DEMO-005" required maxlength="40"/></label>
+        <label>Registration reference <span class="label-hint">Local preview only</span><input name="regNo" placeholder="Registration reference" required maxlength="40"/></label>
       </div>
       <div id="existing-product-field" hidden><label>Choose an existing product<select name="existingProductId">${productOptions}</select></label></div>
       <div class="form-section-label batch-label">BATCH DETAILS</div>
@@ -1220,7 +1687,7 @@ async function openQrModal(batchId) {
   const batch = data.batches.find((item) => item.id === batchId);
   if (!batch) return showToast("That batch record could not be found.");
   const product = getProduct(batch.productId);
-  renderModal(`<div class="qr-modal-content"><div class="modal-icon">${icon("scan", 21)}</div><span class="eyebrow">BATCH VERIFICATION LABEL</span><h2>${escapeHtml(product?.name || "Product")}</h2><p>${escapeHtml(product?.company || "")} · ${escapeHtml(product?.regNo || "")}</p><div class="qr-loading">Preparing QR code…</div><div class="qr-details"><span>Batch number</span><strong>${escapeHtml(batch.batchNo)}</strong><span>Unique verification code</span><strong class="mono-code">${escapeHtml(batch.code)}</strong></div><p class="qr-warning">${icon("shield", 15)} Demo label only — not an official NAFDAC label.</p><button class="button button-secondary qr-print" data-action="print-qr">${icon("download", 16)} Print batch label</button></div>`, "Batch QR code");
+  renderModal(`<div class="qr-modal-content"><div class="modal-icon">${icon("scan", 21)}</div><span class="eyebrow">LOCAL PREVIEW LABEL</span><h2>${escapeHtml(product?.name || "Product")}</h2><p>${escapeHtml(product?.company || "")} · ${escapeHtml(product?.regNo || "")}</p><div class="qr-loading">Preparing QR code…</div><div class="qr-details"><span>Batch number</span><strong>${escapeHtml(batch.batchNo)}</strong><span>Preview code</span><strong class="mono-code">${escapeHtml(batch.code)}</strong></div><p class="qr-warning">${icon("shield", 15)} Local preview only — not registered in the verification backend or an official NAFDAC label.</p><button class="button button-secondary qr-print" data-action="print-qr">${icon("download", 16)} Print preview label</button></div>`, "Batch QR code");
   try {
     const canvas = makeQrCanvas(`VERIFY:${batch.code}`);
     const loading = document.querySelector(".qr-loading");
@@ -1266,27 +1733,83 @@ function confirmAccountDeletion() {
   `, "Delete account");
 }
 
-function verifyCode(rawCode) {
-  const code = rawCode.trim().replace(/^VERIFY:/i, "").trim().toUpperCase();
-  const batch = data.batches.find((item) => item.code.toUpperCase() === code || item.batchNo.toUpperCase() === code);
+function safeProductImageUrl(value) {
+  if (typeof value !== "string" || !value) return "";
+  try {
+    const url = new URL(value);
+    return url.protocol === "https:" ? url.href : "";
+  } catch {
+    return "";
+  }
+}
+
+function renderVerificationResult(entry) {
+  const statusContent = {
+    AUTHENTIC: {
+      title: "Code found in the registered database.",
+      description: "This code is registered and has not been used before. That does not prove this physical product is genuine; copied codes can be scanned first."
+    },
+    SUSPICIOUS: {
+      title: "Repeated use detected.",
+      description: "This registered code has been used before. The repeated activity is suspicious and the physical product should be checked carefully."
+    },
+    UNRECOGNISED: {
+      title: "Code not recognised.",
+      description: "The backend did not find this code in the registered product database. Check the characters and contact the manufacturer if needed."
+    }
+  }[entry.status];
+  const product = entry.product;
+  const imageUrl = safeProductImageUrl(product?.image_url);
+  const image = product
+    ? imageUrl
+      ? `<img class="verification-product-image" src="${escapeHtml(imageUrl)}" alt="${escapeHtml(product.name)}" loading="lazy"/>`
+      : `<span class="verification-product-placeholder" aria-hidden="true">${icon("box", 26)}</span>`
+    : "";
+  const details = product
+    ? `<div class="result-details"><span>Product name</span><strong>${escapeHtml(product.name)}</strong><span>Manufacturer</span><strong>${escapeHtml(product.manufacturer)}</strong><span>Product category</span><strong>${escapeHtml(product.category)}</strong>${entry.batch_or_serial ? `<span>Batch / serial number</span><strong>${escapeHtml(entry.batch_or_serial)}</strong>` : ""}<span>Verification date</span><strong>${escapeHtml(new Date(entry.verified_at).toLocaleString())}</strong></div>`
+    : `<div class="result-details"><span>Verification date</span><strong>${escapeHtml(new Date(entry.verified_at).toLocaleString())}</strong></div>`;
+  return `<article class="result-card result-${entry.status.toLowerCase()}"><span class="result-icon">${icon(entry.status === "AUTHENTIC" ? "check" : "close", 21)}</span><div class="result-content"><span class="result-label">${escapeHtml(entry.status)}</span><h3>${escapeHtml(statusContent.title)}</h3><p>${escapeHtml(statusContent.description)}</p><strong class="result-code">${escapeHtml(entry.code)}</strong>${product ? `<div class="verification-product">${image}<span><strong>${escapeHtml(product.name)}</strong><small>${escapeHtml(product.manufacturer)}</small></span></div>` : ""}${details}<div class="result-caution">${icon("shield", 16)} Verification is a code check, not a guarantee of authenticity or product safety.</div><button class="text-button" type="button" data-action="report-product">Report this product</button></div></article>`;
+}
+
+function renderVerificationError(message) {
+  return `<div class="verification-error" role="alert">${icon("shield", 17)}<span>${escapeHtml(message)}</span></div>`;
+}
+
+async function verifyCode(rawCode) {
+  const code = normalizeVerificationCode(rawCode);
   const result = document.querySelector("#verification-result");
   if (!result) return;
-  const product = batch ? getProduct(batch.productId) : null;
-  history.unshift({
-    code,
-    matched: Boolean(batch),
-    productName: product?.name || "",
-    checkedAt: new Date().toISOString()
-  });
-  history = history.slice(0, 100);
-  saveHistory();
-  if (!batch) {
-    result.innerHTML = `<div class="result-card result-unknown"><span class="result-icon">${icon("close", 21)}</span><div><span class="result-label">NO MATCH IN THIS DEMO</span><h3>We couldn’t find this batch.</h3><p>Check that the code was entered correctly. This prototype only checks sample records saved in this browser.</p><strong class="result-code">${escapeHtml(code || "No code entered")}</strong></div></div>`;
+  if (!isValidVerificationCode(code)) {
+    result.innerHTML = renderVerificationError("Enter a valid code using 6–80 letters, numbers, or hyphens.");
     return;
   }
-  batch.scans = Number(batch.scans || 0) + 1;
-  saveData();
-  result.innerHTML = `<div class="result-card result-match"><span class="result-icon">${icon("check", 21)}</span><div><span class="result-label">DEMO RECORD MATCHED</span><h3>This code matches a saved batch.</h3><p>Compare the details below with the product and packaging in front of you.</p><div class="result-details"><span>Product</span><strong>${escapeHtml(product?.name || "Unknown product")}</strong><span>Company in demo record</span><strong>${escapeHtml(product?.company || "Not recorded")}</strong><span>Demo registration reference</span><strong>${escapeHtml(product?.regNo || "Not recorded")}</strong><span>Batch / lot number</span><strong>${escapeHtml(batch.batchNo)}</strong><span>Best before / expiry</span><strong>${formatDate(batch.expiry)}</strong></div><div class="result-caution">${icon("shield", 16)} A code match alone cannot confirm authenticity, official registration, or safety.</div></div></div>`;
+
+  const form = document.querySelector("#verify-form");
+  const submitButton = form?.querySelector('[type="submit"]');
+  if (submitButton) submitButton.disabled = true;
+  if (form) form.setAttribute("aria-busy", "true");
+  activeVerificationResult = null;
+  result.innerHTML = `<div class="loading-state" role="status">${icon("scan", 18)} Sending a secure verification request…</div>`;
+
+  try {
+    const response = await requestProductVerification(supabase, code);
+    const entry = { id: crypto.randomUUID(), code, ...response };
+    history.unshift(entry);
+    history = history.slice(0, 100);
+    saveHistory();
+    activeVerificationResult = entry;
+    result.innerHTML = renderVerificationResult(entry);
+    if (authUser) void loadCustomerNotifications();
+  } catch (error) {
+    console.error("Product verification failed.", error);
+    const message = error.message === "Failed to send a request to the Edge Function"
+      ? "Could not reach the verification service. No result was recorded; please try again later."
+      : error.message || "The verification service is unavailable. No result was recorded.";
+    result.innerHTML = renderVerificationError(message);
+  } finally {
+    if (submitButton?.isConnected) submitButton.disabled = false;
+    if (form?.isConnected) form.setAttribute("aria-busy", "false");
+  }
 }
 
 function showToast(message) {
@@ -1296,53 +1819,63 @@ function showToast(message) {
   window.setTimeout(() => { if (root) root.innerHTML = ""; }, 3400);
 }
 
+function setCameraInstructions(message) {
+  const instructions = document.querySelector("#camera-instructions");
+  if (instructions) instructions.textContent = message;
+}
+
 async function startCamera() {
-  const cameraButton = document.querySelector("#camera-view");
-  if (!("BarcodeDetector" in window)) {
-    showToast("QR camera scanning is not supported in this browser. Enter the code manually.");
+  const cameraView = document.querySelector("#camera-view");
+  if (!cameraView) return;
+  if (!window.isSecureContext) {
+    setCameraInstructions("Camera access requires HTTPS or localhost. Enter the printed code below instead.");
     return;
   }
   if (!navigator.mediaDevices?.getUserMedia) {
-    showToast("Camera access requires HTTPS or localhost. Enter the code manually.");
+    setCameraInstructions("This browser cannot access a camera. Enter the printed code below instead.");
     return;
   }
+
+  cameraView.innerHTML = `<video id="camera-video" autoplay playsinline muted></video><p class="camera-instructions" id="camera-instructions" role="status" aria-live="polite">Requesting camera permission…</p><button class="camera-stop" type="button" data-action="stop-camera">Stop camera</button>`;
   try {
-    const detector = new BarcodeDetector({ formats: ["qr_code"] });
-    activeCamera = await navigator.mediaDevices.getUserMedia({ video: { facingMode: { ideal: "environment" } } });
-    cameraButton.innerHTML = `<video id="camera-video" autoplay playsinline muted></video><span class="camera-active-label">Point at a product QR code</span><button class="camera-stop" type="button" data-action="stop-camera">Stop camera</button>`;
+    const { BrowserQRCodeReader } = await import("@zxing/browser");
+    const reader = new BrowserQRCodeReader();
     const video = document.querySelector("#camera-video");
-    video.srcObject = activeCamera;
-    await video.play();
-    scanLoop = window.setInterval(async () => {
-      if (!video.videoWidth || !activeCamera) return;
-      try {
-        const codes = await detector.detect(video);
-        if (codes.length && codes[0].rawValue) {
-          stopCamera();
-          const codeInput = document.querySelector("#verify-code");
-          if (codeInput) codeInput.value = codes[0].rawValue;
-          verifyCode(codes[0].rawValue);
-        }
-      } catch (error) {
-        console.error("Could not read a QR code from the camera.", error);
-        stopCamera();
-        showToast("Could not read that QR code. Please enter the code manually.");
-      }
-    }, 350);
+    let codeFound = false;
+    cameraControls = await reader.decodeFromConstraints({
+      audio: false,
+      video: { facingMode: { ideal: "environment" } }
+    }, video, (result) => {
+      if (!result || codeFound) return;
+      codeFound = true;
+      const code = result.getText();
+      stopCamera();
+      const codeInput = document.querySelector("#verify-code");
+      if (codeInput) codeInput.value = normalizeVerificationCode(code);
+      void verifyCode(code);
+    });
+    if (!codeFound) setCameraInstructions("Camera is ready. Hold the product QR code steadily in view.");
   } catch (error) {
-    console.error("Could not start camera scanning.", error);
+    console.error("Could not start QR camera scanning.", error);
     stopCamera();
-    showToast(error.name === "NotAllowedError" ? "Camera permission was denied. Enter the code manually." : "Could not start the camera. Enter the code manually.");
+    const message = error.name === "NotAllowedError" || error.name === "PermissionDeniedError"
+      ? "Camera permission was denied. Allow camera access in your browser or device settings, then try again. You can enter the code manually."
+      : error.name === "NotFoundException" || error.name === "NotFoundError"
+        ? "No camera was found. Connect a camera or enter the code manually."
+        : error.name === "NotReadableError"
+          ? "The camera is unavailable or in use by another app. Close other camera apps or enter the code manually."
+          : "QR scanning could not start. Check camera permissions and use the manual code option if needed.";
+    setCameraInstructions(message);
   }
 }
 
 function stopCamera() {
-  if (scanLoop) window.clearInterval(scanLoop);
-  scanLoop = null;
-  if (activeCamera) activeCamera.getTracks().forEach((track) => track.stop());
-  activeCamera = null;
+  if (cameraControls) cameraControls.stop();
+  cameraControls = null;
   const view = document.querySelector("#camera-view");
-  if (view) view.innerHTML = `<span class="camera-frame"><i></i><i></i><i></i><i></i><span>${icon("camera", 27)}</span></span><strong>Scan a QR code with your camera</strong><small>Camera scanning requires permission and a secure connection.</small>`;
+  if (view) {
+    view.innerHTML = `<button class="camera-trigger" type="button" data-action="start-camera"><span class="camera-frame"><i></i><i></i><i></i><i></i><span>${icon("camera", 27)}</span></span><strong>Scan a QR code with your camera</strong><small>Camera permission is requested only when you start scanning.</small></button><p class="camera-instructions" id="camera-instructions" role="status" aria-live="polite">If camera access is unavailable, enter the printed code below.</p>`;
+  }
 }
 
 function createProductAndBatch(form) {
@@ -1381,7 +1914,7 @@ function createProductAndBatch(form) {
   activeView = "batches";
   render();
   openQrModal(batch.id);
-  showToast("Batch saved. A unique QR label is ready.");
+  showToast("Local preview saved. Its code is not registered in the verification backend.");
 }
 
 function handlePrint() {
@@ -1397,7 +1930,7 @@ function handlePrint() {
   const heading = qrContent.querySelector("h2")?.textContent || "Product";
   const company = qrContent.querySelector(".qr-modal-content > p")?.textContent || "";
   const details = [...qrContent.querySelectorAll(".qr-details span, .qr-details strong")].map((node) => `<div>${escapeHtml(node.textContent)}</div>`).join("");
-  printWindow.document.write(`<!doctype html><html><head><title>Batch verification label</title><style>body{font:16px Arial,sans-serif;color:#173b31;padding:32px;text-align:center}.label{max-width:380px;margin:0 auto;border:1px solid #dce5df;border-radius:16px;padding:28px}.label img{width:220px;height:220px}.info{display:grid;grid-template-columns:1fr 1fr;text-align:left;gap:12px;padding:18px 0}.info div:nth-child(odd){color:#64736c}.warning{font-size:12px;color:#8a693b;border-top:1px solid #eee;padding-top:16px}</style></head><body><main class="label"><h2>${escapeHtml(heading)}</h2><p>${escapeHtml(company)}</p><img src="${image}" alt="Batch QR code"/><section class="info">${details}</section><p class="warning">Demo label only · Not an official NAFDAC label</p></main><script>window.onload=()=>window.print();</script></body></html>`);
+  printWindow.document.write(`<!doctype html><html><head><title>Local preview QR label</title><style>body{font:16px Arial,sans-serif;color:#173b31;padding:32px;text-align:center}.label{max-width:380px;margin:0 auto;border:1px solid #dce5df;border-radius:16px;padding:28px}.label img{width:220px;height:220px}.info{display:grid;grid-template-columns:1fr 1fr;text-align:left;gap:12px;padding:18px 0}.info div:nth-child(odd){color:#64736c}.warning{font-size:12px;color:#8a693b;border-top:1px solid #eee;padding-top:16px}</style></head><body><main class="label"><h2>${escapeHtml(heading)}</h2><p>${escapeHtml(company)}</p><img src="${image}" alt="Preview QR code"/><section class="info">${details}</section><p class="warning">Local preview only · Not registered in the verification backend or an official NAFDAC label</p></main><script>window.onload=()=>window.print();</script></body></html>`);
   printWindow.document.close();
 }
 
@@ -1415,6 +1948,7 @@ app.addEventListener("click", (event) => {
     const destination = `#${viewPaths[activeView]}`;
     if (window.location.hash !== destination) window.location.hash = destination;
     render();
+    loadViewData(activeView);
     if (target.dataset.focusCode) document.querySelector("#verify-code")?.focus();
     return;
   }
@@ -1429,6 +1963,17 @@ app.addEventListener("click", (event) => {
     renderModal(`<h2>Sign out of VeriSure?</h2><p>You can sign in again at any time to manage your customer account.</p><div class="modal-actions"><button class="button button-secondary" type="button" data-action="close-modal">Cancel</button><button class="button button-primary" type="button" data-action="sign-out-confirmed">Sign out</button></div>`, "Sign out");
   }
   if (action === "confirm-delete-account") confirmAccountDeletion();
+  if (action === "toggle-company-follow") void toggleCompanyFollow(target);
+  if (action === "mark-notification-read") void markCustomerNotificationsRead(target.dataset.id);
+  if (action === "mark-all-notifications-read") void markCustomerNotificationsRead();
+  if (action === "report-product") {
+    pendingReport = {
+      productName: activeVerificationResult?.product?.name || "",
+      code: activeVerificationResult?.code || ""
+    };
+    navigateToView("help");
+    window.setTimeout(() => document.querySelector("#counterfeit-report-form [name='description']")?.focus(), 0);
+  }
   if (action === "google-sign-in") void startGoogleSignIn(target);
   if (action === "resend-verification") {
     pendingAuthEmail = authUser?.email || "";
@@ -1437,9 +1982,12 @@ app.addEventListener("click", (event) => {
   }
   if (action === "show-policy") {
     const isPrivacy = target.dataset.policy === "privacy";
-    renderModal(`<h2>${isPrivacy ? "Privacy Policy" : "Terms and Conditions"}</h2><p>${isPrivacy ? "Account details are processed by Supabase when authentication is configured. Appearance preferences and verification history are stored locally in this browser; verification history is not uploaded to your account." : "VeriSure is an independent demonstration. Product records and verification responses shown here are sample data and are not official product or safety determinations."}</p><p>VeriSure is not an official regulatory service. Contact details for this prototype are not configured.</p>`, isPrivacy ? "Privacy Policy" : "Terms and Conditions");
+    const view = isPrivacy ? "privacy" : "terms";
+    renderModal(`<h2>${isPrivacy ? "Privacy Policy (draft)" : "Terms and Conditions (draft)"}</h2><p>${isPrivacy ? "The draft explains account data, verification records, reports, location safeguards, retention and customer choices." : "The draft covers acceptable use, account responsibilities, reporting, verification limitations and platform availability."}</p><p>These documents require owner and qualified legal review; no legal identity, address or regulatory approval is claimed.</p><a class="button button-primary modal-submit" href="#${viewPaths[view]}" data-view="${view}">Read the full draft</a>`, isPrivacy ? "Privacy Policy draft" : "Terms and Conditions draft");
   }
-  if (action === "cookie-preferences") renderModal(`<h2>Cookie Preferences</h2><p>This prototype does not use advertising or analytics cookies. Appearance preferences and verification history are stored locally in your browser.</p><label class="cookie-option"><input type="checkbox" checked disabled/> Essential local preferences</label><button class="button button-primary modal-submit" type="button" data-action="save-cookie-preferences">Save preferences</button>`, "Cookie Preferences");
+  if (action === "cookie-preferences" || action === "customize-cookies") renderCookiePreferencesModal();
+  if (action === "accept-cookies") persistCookiePreferences(true, true);
+  if (action === "reject-cookies") persistCookiePreferences(false, false);
   if (action === "clear-history") {
     history = [];
     saveHistory();
@@ -1447,6 +1995,13 @@ app.addEventListener("click", (event) => {
   }
   if (action === "start-camera") startCamera();
   if (action === "stop-camera") stopCamera();
+  if (action === "revisit-result") {
+    const entry = history.find((item) => item.id === target.dataset.id);
+    if (entry) {
+      activeVerificationResult = entry;
+      navigateToView("verify");
+    }
+  }
 });
 
 app.addEventListener("submit", (event) => {
@@ -1454,16 +2009,7 @@ app.addEventListener("submit", (event) => {
   if (!(form instanceof HTMLFormElement)) return;
   if (form.id === "verify-form") {
     event.preventDefault();
-    const submitButton = form.querySelector('[type="submit"]');
-    const code = new FormData(form).get("code");
-    submitButton.disabled = true;
-    form.setAttribute("aria-busy", "true");
-    document.querySelector("#verification-result").innerHTML = `<div class="loading-state" role="status">${icon("scan", 18)} Checking the code against available demo records…</div>`;
-    window.setTimeout(() => {
-      verifyCode(code);
-      submitButton.disabled = false;
-      form.setAttribute("aria-busy", "false");
-    }, 120);
+    void verifyCode(new FormData(form).get("code"));
     return;
   }
 
@@ -1474,7 +2020,10 @@ app.addEventListener("submit", (event) => {
     "resend-verification-form": handleResendVerification,
     "complete-profile-form": handleCompleteProfile,
     "profile-form": handleProfileUpdate,
-    "phone-otp-form": handlePhoneOtp
+    "phone-otp-form": handlePhoneOtp,
+    "customer-enquiry-form": handleEnquirySubmit,
+    "counterfeit-report-form": handleCounterfeitReportSubmit,
+    "notification-preferences-form": handleNotificationPreferencesSubmit
   };
   if (formHandlers[form.id]) {
     event.preventDefault();
@@ -1516,7 +2065,20 @@ app.addEventListener("submit", (event) => {
   }
 });
 
+app.addEventListener("input", (event) => {
+  if (event.target.id === "history-search") {
+    historySearchTerm = event.target.value;
+    const entries = document.querySelector("#history-entries");
+    if (entries) entries.innerHTML = renderHistoryEntries();
+  }
+});
+
 app.addEventListener("change", (event) => {
+  if (event.target.id === "history-status-filter") {
+    historyStatusFilter = event.target.value;
+    const entries = document.querySelector("#history-entries");
+    if (entries) entries.innerHTML = renderHistoryEntries();
+  }
   if (event.target.id === "theme-preference") {
     themePreference = event.target.value;
     document.documentElement.dataset.theme = themePreference;
@@ -1539,6 +2101,7 @@ window.addEventListener("hashchange", () => {
     mobileMenuOpen = false;
     stopCamera();
     render();
+    loadViewData(nextView);
     initializeAuth();
   }
 });
@@ -1550,6 +2113,7 @@ document.addEventListener("keydown", (event) => {
     if (mobileMenuOpen) {
       mobileMenuOpen = false;
       render();
+      loadViewData(activeView);
     }
   }
 });
